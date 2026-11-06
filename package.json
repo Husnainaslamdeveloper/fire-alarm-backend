@@ -1,0 +1,15 @@
+{
+  "name": "smart-fire-alarm-backend",
+  "version": "0.1.0",
+  "description": "Smart Fire Alarm System - Node.js + SQL Backend API & Hardware Telemetry Simulator",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "reset-db": "node src/resetDb.js",
+    "inspect-db": "node src/inspectDb.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
