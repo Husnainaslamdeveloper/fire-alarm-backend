@@ -43,11 +43,13 @@ CREATE TABLE IF NOT EXISTS otp_codes (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- 3. LOGGED-IN FAMILY DEVICES & PUSH TOKENS (US-AUTH-04, US-SET-04, SYS-14)
+-- 3. LOGGED-IN FAMILY DEVICES & PUSH TOKENS (US-AUTH-04, US-SET-04, SYS-14, FD-37)
 CREATE TABLE IF NOT EXISTS user_devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
     device_name TEXT NOT NULL,
+    phone_number TEXT DEFAULT '+92 301 7654321',
+    access_role TEXT NOT NULL DEFAULT 'primary' CHECK (access_role IN ('primary', 'guest')),
     platform TEXT NOT NULL DEFAULT 'iOS',
     push_token TEXT NOT NULL,
     is_current INTEGER NOT NULL DEFAULT 0,
@@ -59,12 +61,16 @@ CREATE TABLE IF NOT EXISTS user_devices (
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
--- 4. HARDWARE FIRE CONTROL PANELS (US-PNL-01..09, SYS-06, SYS-09)
+-- 4. HARDWARE FIRE CONTROL PANELS (US-PNL-01..09, SYS-06, SYS-09, FD-08..FD-18)
 CREATE TABLE IF NOT EXISTS panels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     panel_uid TEXT NOT NULL UNIQUE,
     user_id INTEGER DEFAULT NULL,
-    panel_name TEXT NOT NULL DEFAULT 'Main Fire Panel',
+    panel_name TEXT NOT NULL DEFAULT 'My Home',
+    street_address TEXT DEFAULT 'House 12, Street 5, DHA',
+    city TEXT DEFAULT 'Lahore',
+    latitude REAL DEFAULT 31.4697,
+    longitude REAL DEFAULT 74.4111,
     link_address_32bit TEXT DEFAULT NULL,
     status TEXT NOT NULL DEFAULT 'Working' CHECK (status IN ('Working', 'Fault', 'In Alarm', 'Offline', 'Inactive', 'Deleted')),
     wifi_ssid TEXT DEFAULT 'Home-Fiber-5G',
@@ -74,6 +80,22 @@ CREATE TABLE IF NOT EXISTS panels (
     last_reminder_at TEXT DEFAULT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+-- 4B. PER-PANEL ACCESS MEMBERS (Primary Owner, Multiple Secondary Users & Guests per Panel — FD-37 / US-34)
+CREATE TABLE IF NOT EXISTS panel_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id INTEGER NOT NULL,
+    user_id INTEGER DEFAULT NULL,
+    member_email TEXT NOT NULL,
+    member_name TEXT NOT NULL DEFAULT '',
+    member_phone TEXT DEFAULT '',
+    access_role TEXT NOT NULL DEFAULT 'secondary' CHECK (access_role IN ('primary', 'secondary', 'guest')),
+    added_by_user_id INTEGER DEFAULT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(panel_id, member_email),
+    FOREIGN KEY (panel_id) REFERENCES panels(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 5. HOUSEHOLD FLOORS (US-FLR-01..05)
@@ -87,13 +109,14 @@ CREATE TABLE IF NOT EXISTS floors (
     FOREIGN KEY (panel_id) REFERENCES panels(id) ON DELETE CASCADE
 );
 
--- 6. WIRELESS SMOKE/FIRE SENSORS (8-Bit Hex Address 01..FE, US-SNS-01..11, SYS-07..08)
+-- 6. WIRELESS SMOKE/GAS SENSORS & CALL POINTS (8-Bit Hex Address 01..FE, FD-19..FD-28)
 CREATE TABLE IF NOT EXISTS sensors (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     panel_id INTEGER NOT NULL,
     floor_id INTEGER DEFAULT NULL,
     hex_address TEXT NOT NULL,
     room_name TEXT DEFAULT NULL,
+    device_type TEXT NOT NULL DEFAULT 'smoke' CHECK (device_type IN ('smoke', 'gas', 'call')),
     status TEXT NOT NULL DEFAULT 'Online' CHECK (status IN ('Online', 'Offline', 'In Alarm')),
     battery_voltage REAL DEFAULT NULL,
     battery_percent INTEGER DEFAULT NULL,

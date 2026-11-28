@@ -1,0 +1,533 @@
+// ============================================================================
+// Alert Shepherd — Real-Time Bidirectional WebSocket & RF Protocol Bridge
+// Implements the Fire Alarm Panel <-> Server <-> Mobile App Specification:
+//   • Commands (App -> Server -> Panel):
+//       ENTER_PAIRING_MODE, EXIT_PAIRING_MODE, RESET_SENSOR, SILENCE_SIREN, RUN_SELF_TEST
+//   • Events (Panel -> Server -> App + Admin Console):
+//       PAIRING_MODE_ACTIVE, PAIRING_TIMEOUT, SENSOR_PAIRED, ALARM_TRIGGERED,
+//       PANEL_ONLINE, PANEL_OFFLINE
+//   • 8-bit RF Address Validation: 0x01..0xFE (0x00 reserved unpaired, 0xFF broadcast)
+// ============================================================================
+
+const { WebSocketServer } = require('ws');
+const { URL } = require('node:url');
+const {
+  db,
+  writeAuditLog,
+  writeHistoryEvent,
+  createAdminNotification,
+  enrichSensor,
+  getPanelMemberUserIds,
+} = require('./db');
+const { voltageToPercentage, formatPKT } = require('./utils');
+
+// Normalize 8-bit hex address: "0x05" | "5" | "05" -> "05" (or null if outside 0x01..0xFE)
+function normalizeHexAddress(raw) {
+  if (raw === undefined || raw === null) return null;
+  const cleaned = String(raw).trim().replace(/^0x/i, '').toUpperCase();
+  const num = parseInt(cleaned, 16);
+  if (Number.isNaN(num) || num < 0x01 || num > 0xfe) return null;
+  return num.toString(16).toUpperCase().padStart(2, '0');
+}
+
+function formatHexPrefixed(hex2) {
+  return `0x${String(hex2 || '00').toUpperCase().padStart(2, '0')}`;
+}
+
+function findPanelByIdentifier(panelIdOrUid, autoRegisterHardware = false) {
+  if (!panelIdOrUid) return null;
+  const raw = String(panelIdOrUid).trim();
+  if (/^\d+$/.test(raw)) {
+    const byId = db.prepare('SELECT * FROM panels WHERE id = ?').get(Number(raw));
+    if (byId) return byId;
+  }
+  const upper = raw.toUpperCase();
+  let found =
+    db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ? OR UPPER(link_address_32bit) = ?').get(upper, upper) ||
+    null;
+
+  // Auto-register official ASPNL000000 series hardware panel when physical unit connects
+  if (!found && autoRegisterHardware && /^ASPNL\d{6,}$/.test(upper)) {
+    const now = new Date().toISOString();
+    const ins = db
+      .prepare(`
+        INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
+        VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
+      `)
+      .run(upper, `Panel ${upper}`, now, now);
+    found = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
+  }
+  return found;
+}
+
+function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident }) {
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+
+  // Active live connections
+  const panelSockets = new Map(); // panelDbId -> WebSocket
+  const appSockets = new Map(); // userId -> Set<WebSocket>
+  const pairingTimers = new Map(); // panelDbId -> NodeJS.Timeout
+
+  function sendJsonSafe(ws, payload) {
+    if (ws && ws.readyState === 1) {
+      try {
+        ws.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function pushToUserApps(userId, payload) {
+    if (!userId) return 0;
+    const set = appSockets.get(Number(userId));
+    if (!set) return 0;
+    let count = 0;
+    for (const ws of set) {
+      if (sendJsonSafe(ws, payload)) count++;
+    }
+    return count;
+  }
+
+  function pushToPanelMembers(panelId, payload, extraUserId = null) {
+    const memberIds = new Set(getPanelMemberUserIds(panelId));
+    if (extraUserId) memberIds.add(Number(extraUserId));
+    let total = 0;
+    for (const uid of memberIds) {
+      total += pushToUserApps(uid, payload);
+    }
+    return total;
+  }
+
+  function sendCommandToPanel(panelIdOrUid, cmdPayload) {
+    const panel = findPanelByIdentifier(panelIdOrUid);
+    if (!panel) return { delivered: false, reason: 'Panel not found' };
+    const ws = panelSockets.get(panel.id);
+    if (!ws || ws.readyState !== 1) {
+      return { delivered: false, panel, reason: 'Panel WebSocket is not connected' };
+    }
+    const ok = sendJsonSafe(ws, cmdPayload);
+    return { delivered: ok, panel };
+  }
+
+  function clearPairingTimer(panelDbId) {
+    const existing = pairingTimers.get(panelDbId);
+    if (existing) {
+      clearTimeout(existing);
+      pairingTimers.delete(panelDbId);
+    }
+  }
+
+  function startPairingSession(panel, timeoutSec = 60, requestedByUserId = null) {
+    clearPairingTimer(panel.id);
+    const sec = Math.max(10, Math.min(180, Number(timeoutSec) || 60));
+    const cmd = {
+      cmd: 'ENTER_PAIRING_MODE',
+      panel_id: panel.panel_uid,
+      timeout_sec: sec,
+      timestamp: Math.floor(Date.now() / 1000),
+    };
+
+    const delivered = sendCommandToPanel(panel.id, cmd).delivered;
+
+    // 60s safety timeout on server side (Section 4.1 Safety Timeout)
+    const timer = setTimeout(() => {
+      pairingTimers.delete(panel.id);
+      const timeoutEvent = {
+        event: 'PAIRING_TIMEOUT',
+        panel_id: panel.panel_uid,
+        panel_db_id: panel.id,
+        timestamp: Math.floor(Date.now() / 1000),
+      };
+      pushToPanelMembers(panel.id, timeoutEvent, requestedByUserId);
+      sendCommandToPanel(panel.id, {
+        cmd: 'EXIT_PAIRING_MODE',
+        panel_id: panel.panel_uid,
+        timestamp: Math.floor(Date.now() / 1000),
+      });
+      broadcastSseUpdate('pairing_timeout', { panelId: panel.id });
+    }, sec * 1000);
+
+    pairingTimers.set(panel.id, timer);
+    broadcastSseUpdate('pairing_mode_started', { panelId: panel.id, panelUid: panel.panel_uid, timeoutSec: sec });
+
+    return {
+      ok: true,
+      panelId: panel.id,
+      panelUid: panel.panel_uid,
+      panelConnected: delivered,
+      expires_in: sec,
+    };
+  }
+
+  function exitPairingSession(panel) {
+    if (!panel) return;
+    clearPairingTimer(panel.id);
+    sendCommandToPanel(panel.id, {
+      cmd: 'EXIT_PAIRING_MODE',
+      panel_id: panel.panel_uid,
+      timestamp: Math.floor(Date.now() / 1000),
+    });
+    broadcastSseUpdate('pairing_mode_exited', { panelId: panel.id });
+  }
+
+  // Handle Panel -> Server EVENT: SENSOR_PAIRED (Section 5 #3)
+  function handleSensorPairedEvent(panel, msg) {
+    const newHex = normalizeHexAddress(msg.sensor_address);
+    if (!newHex) {
+      return { ok: false, error: 'Invalid 8-bit sensor_address (must be 0x01 to 0xFE).' };
+    }
+    const prevHex = normalizeHexAddress(msg.previous_address);
+
+    // Stop pairing timeout timer since a real RF sensor paired
+    clearPairingTimer(panel.id);
+
+    const now = new Date().toISOString();
+    const volt = msg.battery_voltage !== undefined ? Number(msg.battery_voltage) : 3.27;
+    const pct = voltageToPercentage(volt);
+
+    // Deduplication / Re-pairing edge case (Section 4.1)
+    if (prevHex && prevHex !== newHex) {
+      db.prepare('DELETE FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?').run(panel.id, prevHex);
+    }
+
+    let sensorRow = db
+      .prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?')
+      .get(panel.id, newHex);
+
+    if (sensorRow) {
+      db.prepare('UPDATE sensors SET status = ?, battery_voltage = ?, battery_percent = ?, last_updated_at = ? WHERE id = ?').run(
+        'Online',
+        volt,
+        pct,
+        now,
+        sensorRow.id
+      );
+      sensorRow = db.prepare('SELECT * FROM sensors WHERE id = ?').get(sensorRow.id);
+    } else {
+      const defaultFloor = db
+        .prepare('SELECT id FROM floors WHERE panel_id = ? ORDER BY sort_order ASC LIMIT 1')
+        .get(panel.id);
+      const ins = db
+        .prepare(`
+          INSERT INTO sensors (panel_id, floor_id, hex_address, room_name, device_type, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at)
+          VALUES (?, ?, ?, NULL, 'smoke', 'Online', ?, ?, 'Passed', 'physical_button', ?)
+        `)
+        .run(panel.id, defaultFloor ? defaultFloor.id : null, newHex, volt, pct, now);
+      sensorRow = db.prepare('SELECT * FROM sensors WHERE id = ?').get(ins.lastInsertRowid);
+    }
+
+    const enriched = enrichSensor(sensorRow);
+    const floor = sensorRow.floor_id
+      ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensorRow.floor_id)
+      : null;
+
+    writeAuditLog({
+      actorName: `Panel ${panel.panel_uid} (RF)`,
+      actorRole: 'System',
+      actionType: 'SENSOR_PAIRED_RF',
+      panelUid: panel.panel_uid,
+      details: `RF Sensor paired at address ${formatHexPrefixed(newHex)} (previous: ${formatHexPrefixed(prevHex || '00')}) on ${panel.panel_uid}.`,
+    });
+
+    const eventPayload = {
+      event: 'SENSOR_PAIRED',
+      panel_id: panel.panel_uid,
+      panel_db_id: panel.id,
+      sensor_id: sensorRow.id,
+      sensor_uid: enriched.sensor_uid,
+      sensor_address: formatHexPrefixed(newHex),
+      hex_address: newHex,
+      previous_address: formatHexPrefixed(prevHex || '00'),
+      floor_name: floor ? floor.floor_name : '1st Floor',
+      battery_percent: enriched.battery_percent,
+      timestamp: Math.floor(Date.now() / 1000),
+    };
+
+    pushToPanelMembers(panel.id, eventPayload);
+    broadcastSseUpdate('sensor_paired', eventPayload);
+    return { ok: true, eventPayload };
+  }
+
+  // Handle Panel -> Server EVENT: ALARM_TRIGGERED (Section 5 #4 + Alarm Priority)
+  function handleAlarmTriggeredEvent(panel, msg) {
+    // Alarm Priority (Section 4.1): Abort pairing mode immediately if active!
+    if (pairingTimers.has(panel.id)) {
+      exitPairingSession(panel);
+    }
+
+    const hex = normalizeHexAddress(msg.sensor_address) || '01';
+    const sensor = db
+      .prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?')
+      .get(panel.id, hex);
+    const floor =
+      sensor && sensor.floor_id
+        ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensor.floor_id)
+        : null;
+
+    const floorName = floor ? floor.floor_name : '1st Floor';
+    const sensorName =
+      sensor && sensor.room_name && sensor.room_name.trim()
+        ? sensor.room_name.trim()
+        : `Unknown Sensor #${hex}`;
+    const now = new Date().toISOString();
+
+    db.prepare("UPDATE panels SET status = 'In Alarm', last_seen_at = ?, offline_since = NULL WHERE id = ?").run(
+      now,
+      panel.id
+    );
+    if (sensor) {
+      db.prepare("UPDATE sensors SET status = 'In Alarm', last_updated_at = ? WHERE id = ?").run(now, sensor.id);
+    }
+
+    let incident = db
+      .prepare("SELECT * FROM incidents WHERE panel_id = ? AND status != 'Closed' ORDER BY id DESC LIMIT 1")
+      .get(panel.id);
+
+    if (!incident && panel.user_id) {
+      const nextNum = 2046 + db.prepare('SELECT COUNT(*) AS cnt FROM incidents').get().cnt;
+      const incCode = `#INC-${nextNum}`;
+      const ins = db
+        .prepare(`
+          INSERT INTO incidents (incident_code, panel_id, user_id, status, siren_silenced, ivr_call_status, push_sent, email_sent, raised_at)
+          VALUES (?, ?, ?, 'New', 0, 'Not Used', 1, 1, ?)
+        `)
+        .run(incCode, panel.id, panel.user_id, now);
+      incident = db.prepare('SELECT * FROM incidents WHERE id = ?').get(ins.lastInsertRowid);
+
+      db.prepare(`
+        INSERT INTO incident_timeline (incident_id, actor, event_type, description, tone, created_at)
+        VALUES (?, 'RF Panel Gateway', 'alarm_raised', ?, 'danger', ?)
+      `).run(incident.id, `FIRE DETECTED: ${floorName} • ${sensorName} (Addr ${formatHexPrefixed(hex)})`, now);
+
+      createAdminNotification({
+        category: 'new_incident',
+        title: `CRITICAL FIRE ALARM: ${incCode} (${panel.panel_name})`,
+        body: `${floorName} • ${sensorName} (Addr ${formatHexPrefixed(hex)})`,
+        incidentId: incident.id,
+        panelId: panel.id,
+        targetScreen: 'W-09',
+      });
+
+      writeHistoryEvent({
+        panelId: panel.id,
+        userId: panel.user_id,
+        eventType: 'fire_alarm',
+        title: 'Fire Alarm Triggered',
+        locationText: `${floorName} • ${sensorName}`,
+        outcomeText: 'Active',
+        durationText: formatPKT(now),
+      });
+
+      writeAuditLog({
+        actorName: `Panel ${panel.panel_uid} (RF)`,
+        actorRole: 'System',
+        actionType: 'ALARM_TRIGGERED_RF',
+        incidentCode: incCode,
+        panelUid: panel.panel_uid,
+        details: `RF Fire Alarm received from ${panel.panel_uid} (${floorName} • ${sensorName} • Addr ${formatHexPrefixed(hex)}).`,
+      });
+    } else if (incident) {
+      db.prepare('UPDATE incidents SET siren_silenced = 0 WHERE id = ?').run(incident.id);
+    }
+
+    if (incident) {
+      const existsInInc = db
+        .prepare('SELECT id FROM incident_sensors WHERE incident_id = ? AND hex_address = ?')
+        .get(incident.id, hex);
+      if (!existsInInc) {
+        db.prepare(`
+          INSERT INTO incident_sensors (incident_id, sensor_id, floor_name, room_name, hex_address, triggered_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(incident.id, sensor ? sensor.id : null, floorName, sensorName, hex, now);
+      }
+    }
+
+    const eventPayload = {
+      event: 'ALARM_TRIGGERED',
+      panel_id: panel.panel_uid,
+      panel_db_id: panel.id,
+      panel_name: panel.panel_name,
+      city: panel.city || 'Lahore',
+      sensor_address: formatHexPrefixed(hex),
+      sensor_name: sensorName,
+      floor_name: floorName,
+      device_type: sensor ? sensor.device_type || 'smoke' : 'smoke',
+      siren_active: msg.siren_active !== false,
+      incident_id: incident ? incident.id : null,
+      incident: incident && getFullIncident ? getFullIncident(incident.id) : null,
+      timestamp: msg.timestamp || Math.floor(Date.now() / 1000),
+    };
+
+    pushToPanelMembers(panel.id, eventPayload);
+    broadcastSseUpdate('fire_alarm_triggered', eventPayload);
+    return { ok: true, eventPayload };
+  }
+
+  wss.on('connection', (ws, req) => {
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const role = (parsedUrl.searchParams.get('role') || '').toLowerCase();
+
+    // ------------------------------------------------------------------------
+    // A. HARDWARE FIRE ALARM PANEL CONNECTION (ws://.../ws?role=panel&panel_id=...)
+    // ------------------------------------------------------------------------
+    if (role === 'panel') {
+      const panelIdent = parsedUrl.searchParams.get('panel_id') || '';
+      const panel = findPanelByIdentifier(panelIdent, true);
+      if (!panel) {
+        sendJsonSafe(ws, { event: 'ERROR', error: `Unregistered panel_id "${panelIdent}"` });
+        ws.close(1008, 'Unknown panel_id');
+        return;
+      }
+
+      panelSockets.set(panel.id, ws);
+      const now = new Date().toISOString();
+      db.prepare("UPDATE panels SET status = 'Working', offline_since = NULL, last_seen_at = ? WHERE id = ?").run(
+        now,
+        panel.id
+      );
+
+      console.log(`[WS-PANEL] Connected: ${panel.panel_uid} (DB #${panel.id})`);
+      sendJsonSafe(ws, { event: 'PANEL_CONNECTED', panel_id: panel.panel_uid, status: 'Working' });
+
+      pushToPanelMembers(panel.id, {
+        event: 'PANEL_ONLINE',
+        panel_id: panel.panel_uid,
+        panel_db_id: panel.id,
+        panel_name: panel.panel_name,
+      });
+      broadcastSseUpdate('panel_online', { panelId: panel.id, panelUid: panel.panel_uid });
+
+      ws.on('message', (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(String(raw));
+        } catch {
+          return;
+        }
+        const ev = String(msg.event || '').toUpperCase();
+        db.prepare('UPDATE panels SET last_seen_at = ? WHERE id = ?').run(new Date().toISOString(), panel.id);
+
+        if (ev === 'PAIRING_MODE_ACTIVE') {
+          pushToPanelMembers(panel.id, {
+            event: 'PAIRING_MODE_ACTIVE',
+            panel_id: panel.panel_uid,
+            panel_db_id: panel.id,
+            expires_in: Number(msg.expires_in || 60),
+          });
+        } else if (ev === 'PAIRING_TIMEOUT') {
+          clearPairingTimer(panel.id);
+          pushToPanelMembers(panel.id, {
+            event: 'PAIRING_TIMEOUT',
+            panel_id: panel.panel_uid,
+            panel_db_id: panel.id,
+          });
+        } else if (ev === 'SENSOR_PAIRED') {
+          handleSensorPairedEvent(panel, msg);
+        } else if (ev === 'ALARM_TRIGGERED') {
+          handleAlarmTriggeredEvent(panel, msg);
+        }
+      });
+
+      ws.on('close', () => {
+        if (panelSockets.get(panel.id) === ws) {
+          panelSockets.delete(panel.id);
+          const offNow = new Date().toISOString();
+          db.prepare("UPDATE panels SET status = 'Offline', offline_since = ?, last_seen_at = ? WHERE id = ?").run(
+            offNow,
+            offNow,
+            panel.id
+          );
+          console.log(`[WS-PANEL] Disconnected (Offline): ${panel.panel_uid}`);
+          pushToPanelMembers(panel.id, {
+            event: 'PANEL_OFFLINE',
+            panel_id: panel.panel_uid,
+            panel_db_id: panel.id,
+            panel_name: panel.panel_name,
+          });
+          broadcastSseUpdate('panel_offline', { panelId: panel.id, panelUid: panel.panel_uid });
+        }
+      });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // B. MOBILE APP CONNECTION (ws://.../ws?role=app&user_id=...)
+    // ------------------------------------------------------------------------
+    if (role === 'app') {
+      const userId = Number(parsedUrl.searchParams.get('user_id') || 0);
+      if (!userId) {
+        ws.close(1008, 'user_id required');
+        return;
+      }
+      if (!appSockets.has(userId)) appSockets.set(userId, new Set());
+      appSockets.get(userId).add(ws);
+      sendJsonSafe(ws, { event: 'WS_CONNECTED', user_id: userId });
+
+      ws.on('message', (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(String(raw));
+        } catch {
+          return;
+        }
+        const cmd = String(msg.cmd || '').toUpperCase();
+        const panel = findPanelByIdentifier(msg.panel_id || msg.panel_db_id);
+        if (!panel) return;
+
+        if (cmd === 'ENTER_PAIRING_MODE') {
+          startPairingSession(panel, msg.timeout_sec || 60, userId);
+        } else if (cmd === 'EXIT_PAIRING_MODE') {
+          exitPairingSession(panel);
+        } else if (cmd === 'RESET_SENSOR' && msg.sensor_address) {
+          sendCommandToPanel(panel.id, {
+            cmd: 'RESET_SENSOR',
+            panel_id: panel.panel_uid,
+            sensor_address: msg.sensor_address,
+            timestamp: Math.floor(Date.now() / 1000),
+          });
+        } else if (cmd === 'SILENCE_SIREN') {
+          sendCommandToPanel(panel.id, {
+            cmd: 'SILENCE_SIREN',
+            panel_id: panel.panel_uid,
+            timestamp: Math.floor(Date.now() / 1000),
+          });
+        }
+      });
+
+      ws.on('close', () => {
+        const set = appSockets.get(userId);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) appSockets.delete(userId);
+        }
+      });
+      return;
+    }
+
+    ws.close(1008, 'Specify role=panel or role=app');
+  });
+
+  return {
+    wss,
+    startPairingSession,
+    exitPairingSession,
+    sendCommandToPanel,
+    pushToUserApps,
+    pushToPanelMembers,
+    handleSensorPairedEvent,
+    handleAlarmTriggeredEvent,
+    isPanelConnected: (panelDbId) => {
+      const ws = panelSockets.get(Number(panelDbId));
+      return Boolean(ws && ws.readyState === 1);
+    },
+  };
+}
+
+module.exports = {
+  attachWebSocketBridge,
+  normalizeHexAddress,
+  formatHexPrefixed,
+};

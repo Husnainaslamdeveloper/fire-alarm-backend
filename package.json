@@ -11,5 +11,9 @@
   },
   "engines": {
     "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.1",
+    "ws": "^8.23.0"
   }
 }

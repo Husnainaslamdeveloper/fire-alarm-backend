@@ -16,62 +16,60 @@ VALUES
 (9, 'Bilal Ahmed', 'bilal.operator@smartfire.pk', 'Admin1234', 'operator', 'Central Monitoring HQ', 'Gulberg III', 'Floor 4', 'Lahore', '54660', '+92 300 0000333', '', 31.5102, 74.3441, 'Active', 1, 'Shift C • 00:00–08:00 PKT', '2026-10-05T08:00:00Z'),
 (10, 'Usman Tariq', 'usman.supervisor@smartfire.pk', 'Admin1234', 'supervisor', 'Central Monitoring HQ', 'Gulberg III', 'Floor 4', 'Lahore', '54660', '+92 300 0000444', '', 31.5102, 74.3441, 'Active', 1, '24/7 Escalation Supervisor (P2)', '2026-10-05T08:00:00Z');
 
--- 2. LOGGED-IN FAMILY DEVICES (US-AUTH-04 / M-46)
-INSERT INTO user_devices (id, user_id, device_name, platform, push_token, is_current, biometric_enabled, critical_alerts_enabled, dnd_override_enabled, battery_unrestricted, last_active_at)
+-- 2. LOGGED-IN FAMILY DEVICES (US-AUTH-04 / FD-37)
+INSERT INTO user_devices (id, user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, critical_alerts_enabled, dnd_override_enabled, battery_unrestricted, last_active_at)
 VALUES
-(1, 2, 'Husnain''s iPhone 16 Pro (This Phone)', 'iOS 18.1', 'ExponentPushToken[pk-husnain-iphone16]', 1, 1, 1, 1, 1, '2026-11-04T18:08:00Z'),
-(2, 2, 'Ayesha''s Samsung Galaxy S24 (Family)', 'Android 15', 'ExponentPushToken[pk-ayesha-s24]', 0, 1, 1, 1, 1, '2026-11-04T17:55:00Z'),
-(3, 2, 'Living Room iPad Air (Wall Mount)', 'iPadOS 18', 'ExponentPushToken[pk-home-ipad]', 0, 0, 1, 1, 1, '2026-11-04T16:40:00Z');
+(1, 2, 'Husnain Aslam (This Phone • Admin)', '+92 300 1234567', 'primary', 'iOS 18.1', 'ExponentPushToken[pk-husnain-iphone16]', 1, 1, 1, 1, 1, '2026-11-04T18:08:00Z'),
+(2, 2, 'Sara Khan (Family Phone)', '+92 302 1112233', 'guest', 'Android 15', 'ExponentPushToken[pk-ayesha-s24]', 0, 1, 1, 1, 1, '2026-11-04T17:55:00Z'),
+(3, 2, 'Ahmed (Guard Phone)', '+92 333 5550000', 'guest', 'Android 14', 'ExponentPushToken[pk-home-ipad]', 0, 0, 1, 1, 1, '2026-11-04T16:40:00Z');
 
--- 3. PANELS (US-PNL-01..09 / W-12)
-INSERT INTO panels (id, panel_uid, user_id, panel_name, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, last_reminder_at, created_at)
+-- 3. PANELS (US-PNL-01..09 / FD-08..FD-18 / W-12)
+INSERT INTO panels (id, panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, last_reminder_at, created_at)
 VALUES
-(1, 'PNL-PK-8F2A', 2, 'Aslam Residence', '0x7F4A9C21', 'Working', 'Aslam-Fiber-5G', 'v2.4.1-PK', '2026-11-04T18:08:40Z', NULL, NULL, '2026-10-14T10:35:00Z'),
-(2, 'PNL-PK-41C9', 2, 'Gulberg Office', '0x3B9E1044', 'Working', 'Office-Net-PK', 'v2.4.1-PK', '2026-11-04T18:08:35Z', NULL, NULL, '2026-10-19T12:00:00Z'),
-(3, 'PNL-PK-55B2', 3, 'Malik Villa', '0x9A12D408', 'In Alarm', 'Malik-Home-WiFi', 'v2.4.1-PK', '2026-11-04T18:08:30Z', NULL, NULL, '2026-10-16T14:20:00Z'),
-(4, 'PNL-PK-90D1', 4, 'Bedian Farmhouse', '0x55C0E219', 'Offline', 'Farmhouse-TP-Link', 'v2.4.0-PK', '2026-11-04T17:42:10Z', '2026-11-04T17:42:10Z', '2026-11-04T17:57:10Z', '2026-10-18T09:10:00Z'),
-(5, 'PNL-PK-31A0', 5, 'Karachi Clifton', '0x11E8A772', 'Working', 'Clifton-StormFiber', 'v2.4.1-PK', '2026-11-04T18:08:38Z', NULL, NULL, '2026-10-20T11:50:00Z'),
-(6, 'PNL-PK-09E4', 7, 'Model Town Residence (Archived)', '0x00000000', 'Deleted', 'ModelTown-WiFi', 'v2.3.9-PK', '2026-10-10T09:00:00Z', NULL, NULL, '2026-09-12T12:05:00Z'),
-(7, 'PNL-PK-NEW1', NULL, 'Unlinked Factory Panel #1', NULL, 'Working', 'Factory-Ready', 'v2.4.1-PK', '2026-11-04T18:08:00Z', NULL, NULL, '2026-11-01T00:00:00Z'),
-(8, 'PNL-PK-77FF', NULL, 'Unlinked Factory Panel #2', NULL, 'Offline', 'Not Connected', 'v2.4.1-PK', '2026-11-03T12:00:00Z', '2026-11-03T12:00:00Z', NULL, '2026-11-01T00:00:00Z');
+(1, 'AS-48210', 2, 'My Home', 'House 12, Street 5, DHA', 'Lahore', 31.4697, 74.4111, '0x7F4A9C21', 'Working', 'Aslam-Fiber-5G', 'v2.4.1-PK', '2026-11-04T18:08:40Z', NULL, NULL, '2026-10-14T10:35:00Z'),
+(2, 'AS-41092', 2, 'Office', 'Plot 44, Blue Area, F-6', 'Islamabad', 33.7215, 73.0581, '0x3B9E1044', 'Working', 'Office-Net-PK', 'v2.4.1-PK', '2026-11-04T18:08:35Z', NULL, NULL, '2026-10-19T12:00:00Z'),
+(3, 'PNL-PK-55B2', 3, 'Malik Villa', 'Plot 88, Street 12, F-7/3', 'Islamabad', 33.7215, 73.0581, '0x9A12D408', 'In Alarm', 'Malik-Home-WiFi', 'v2.4.1-PK', '2026-11-04T18:08:30Z', NULL, NULL, '2026-10-16T14:20:00Z'),
+(4, 'PNL-PK-90D1', 4, 'Bedian Farmhouse', 'Plot 12, Bedian Road', 'Lahore', 31.4180, 74.5012, '0x55C0E219', 'Offline', 'Farmhouse-TP-Link', 'v2.4.0-PK', '2026-11-04T17:42:10Z', '2026-11-04T17:42:10Z', '2026-11-04T17:57:10Z', '2026-10-18T09:10:00Z'),
+(5, 'PNL-PK-31A0', 5, 'Karachi Clifton', 'Apt 402, Emerald Tower, Clifton', 'Karachi', 24.8138, 67.0303, '0x11E8A772', 'Working', 'Clifton-StormFiber', 'v2.4.1-PK', '2026-11-04T18:08:38Z', NULL, NULL, '2026-10-20T11:50:00Z'),
+(6, 'PNL-PK-09E4', 7, 'Model Town Residence (Archived)', 'House 5, Block C, Model Town', 'Lahore', 31.4820, 74.3290, '0x00000000', 'Deleted', 'ModelTown-WiFi', 'v2.3.9-PK', '2026-10-10T09:00:00Z', NULL, NULL, '2026-09-12T12:05:00Z'),
+(7, 'AS-48211', NULL, 'Unlinked Factory Panel #1', 'House 12, Street 5, DHA', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Factory-Ready', 'v2.4.1-PK', '2026-11-04T18:08:00Z', NULL, NULL, '2026-11-01T00:00:00Z'),
+(8, 'PNL-PK-77FF', NULL, 'Unlinked Factory Panel #2', 'Plot 10, Gulberg', 'Lahore', 31.5102, 74.3441, NULL, 'Offline', 'Not Connected', 'v2.4.1-PK', '2026-11-03T12:00:00Z', '2026-11-03T12:00:00Z', NULL, '2026-11-01T00:00:00Z'),
+(9, 'ASPNL000000', NULL, 'Alert Shepherd Panel #0', 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', '2026-11-04T18:08:00Z', NULL, NULL, '2026-11-01T00:00:00Z'),
+(10, 'ASPNL000001', NULL, 'Alert Shepherd Panel #1', 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', '2026-11-04T18:08:00Z', NULL, NULL, '2026-11-01T00:00:00Z'),
+(11, 'ASPNL000002', NULL, 'Alert Shepherd Panel #2', 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', '2026-11-04T18:08:00Z', NULL, NULL, '2026-11-01T00:00:00Z');
 
--- 4. FLOORS (M-24..M-27 / W-13)
+-- 4. FLOORS (FD-19..FD-24 / W-13)
 INSERT INTO floors (id, panel_id, floor_name, sort_order)
 VALUES
-(1, 1, 'Ground Floor', 1),
-(2, 1, 'First Floor', 2),
-(3, 1, 'Basement', 3),
-(4, 2, 'Main Office Floor', 1),
+(1, 1, '1st Floor', 1),
+(2, 1, 'Ground Floor', 2),
+(3, 1, '2nd Floor', 3),
+(4, 2, '1st Floor', 1),
 (5, 3, 'Ground Floor', 1),
 (6, 3, 'First Floor', 2),
 (7, 4, 'Main Farmhouse Level', 1),
 (8, 5, 'Apartment Level 4', 1);
 
--- 5. SENSORS (8-Bit Hex Addresses 01..FE, M-27 / M-33 / W-09 / W-13)
-INSERT INTO sensors (id, panel_id, floor_id, hex_address, room_name, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at, offline_since)
+-- 5. SENSORS & CALL POINTS (FD-19..FD-28 / W-09 / W-13)
+INSERT INTO sensors (id, panel_id, floor_id, hex_address, room_name, device_type, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at, offline_since)
 VALUES
--- Aslam Residence (PNL-PK-8F2A) - 8 Sensors across 3 floors
-(1, 1, 1, '01', 'Kitchen', 'Online', 3.25, 94, 'Passed', 'app', '2026-11-04T17:45:00Z', NULL),
-(2, 1, 1, '02', 'Living Room', 'Online', 3.18, 88, 'Passed', 'app', '2026-11-04T17:45:00Z', NULL),
-(3, 1, 1, '03', 'Garage', 'Offline', 2.68, 18, 'Passed', 'app', '2026-11-04T17:44:00Z', '2026-11-04T17:44:00Z'),
-(4, 1, 1, '04', 'Guest Bedroom', 'Online', NULL, NULL, 'Pending', 'app', '2026-11-04T17:50:00Z', NULL),
-(5, 1, 1, '06', NULL, 'Online', 3.21, 91, 'Passed', 'physical_button', '2026-11-04T18:02:00Z', NULL),
-(6, 1, 2, '05', 'Master Bedroom', 'Online', 3.28, 98, 'Passed', 'app', '2026-11-04T18:00:00Z', NULL),
-(7, 1, 2, '07', 'Kids Bedroom', 'Online', NULL, NULL, 'Pending', 'app', '2026-11-04T18:00:00Z', NULL),
-(8, 1, 3, '08', 'Utility & Boiler Room', 'Online', 3.15, 85, 'Passed', 'app', '2026-11-04T17:30:00Z', NULL),
--- Gulberg Office (PNL-PK-41C9)
-(9, 2, 4, '01', 'Server Room', 'Online', 3.26, 95, 'Passed', 'app', '2026-11-04T17:00:00Z', NULL),
-(10, 2, 4, '02', 'Reception Lobby', 'Online', 3.20, 90, 'Passed', 'app', '2026-11-04T17:00:00Z', NULL),
-(11, 2, 4, '03', 'Pantry', 'Online', 3.16, 86, 'Passed', 'app', '2026-11-04T17:00:00Z', NULL),
+-- My Home (AS-48210) - 1st Floor & Ground Floor devices matching Final Design 5
+(1, 1, 1, '01', 'Kitchen Sensor', 'smoke', 'Online', 3.22, 92, 'Passed', 'app', '2026-11-04T17:45:00Z', NULL),
+(2, 1, 1, '02', 'Bedroom Sensor', 'smoke', 'Online', 3.15, 85, 'Passed', 'app', '2026-11-04T17:45:00Z', NULL),
+(3, 1, 2, '03', 'Kitchen Gas Sensor', 'gas', 'Online', 3.04, 74, 'Passed', 'app', '2026-11-04T17:44:00Z', NULL),
+(4, 1, 2, '04', 'Main Door Call Point', 'call', 'Online', 2.98, 68, 'Passed', 'app', '2026-11-04T17:50:00Z', NULL),
+-- Office (AS-41092)
+(9, 2, 4, '01', 'Server Room Sensor', 'smoke', 'Online', 3.26, 95, 'Passed', 'app', '2026-11-04T17:00:00Z', NULL),
+(10, 2, 4, '02', 'Reception Call Point', 'call', 'Online', 3.20, 90, 'Passed', 'app', '2026-11-04T17:00:00Z', NULL),
 -- Malik Villa (PNL-PK-55B2)
-(12, 3, 5, '01', 'Main Kitchen', 'Online', 3.22, 92, 'Passed', 'app', '2026-11-04T18:05:00Z', NULL),
-(13, 3, 6, '02', 'Lounge', 'In Alarm', 3.19, 89, 'Passed', 'app', '2026-11-04T18:07:49Z', NULL),
+(12, 3, 5, '01', 'Main Kitchen', 'smoke', 'Online', 3.22, 92, 'Passed', 'app', '2026-11-04T18:05:00Z', NULL),
+(13, 3, 6, '02', 'Lounge', 'smoke', 'In Alarm', 3.19, 89, 'Passed', 'app', '2026-11-04T18:07:49Z', NULL),
 -- Bedian Farmhouse (PNL-PK-90D1)
-(14, 4, 7, '01', 'Dining Hall', 'Offline', 3.05, 72, 'Passed', 'app', '2026-11-04T17:42:10Z', '2026-11-04T17:42:10Z'),
-(15, 4, 7, '02', 'Generator Shed', 'Offline', 2.95, 58, 'Passed', 'app', '2026-11-04T17:42:10Z', '2026-11-04T17:42:10Z'),
+(14, 4, 7, '01', 'Dining Hall', 'smoke', 'Offline', 3.05, 72, 'Passed', 'app', '2026-11-04T17:42:10Z', '2026-11-04T17:42:10Z'),
+(15, 4, 7, '02', 'Generator Shed', 'gas', 'Offline', 2.95, 58, 'Passed', 'app', '2026-11-04T17:42:10Z', '2026-11-04T17:42:10Z'),
 -- Karachi Clifton (PNL-PK-31A0)
-(16, 5, 8, '01', 'Kitchen', 'Online', 3.27, 96, 'Passed', 'app', '2026-11-04T17:15:00Z', NULL),
-(17, 5, 8, '02', 'Master Suite', 'Online', 3.24, 93, 'Passed', 'app', '2026-11-04T17:15:00Z', NULL);
+(16, 5, 8, '01', 'Kitchen', 'smoke', 'Online', 3.27, 96, 'Passed', 'app', '2026-11-04T17:15:00Z', NULL),
+(17, 5, 8, '02', 'Master Suite', 'smoke', 'Online', 3.24, 93, 'Passed', 'app', '2026-11-04T17:15:00Z', NULL);
 
 -- 6. INCIDENTS (W-06, W-08, W-09)
 INSERT INTO incidents (id, incident_code, panel_id, user_id, status, siren_silenced, siren_silenced_at, ivr_call_status, ivr_key_pressed, push_sent, email_sent, handled_by, acknowledged_by, acknowledged_at, closed_by, closed_at, outcome, close_reason, raised_at, confirmed_fire_at)
@@ -110,15 +108,15 @@ VALUES
 (1, 'Husnain (Admin)', 'Admin', 'Spoke with homeowner on primary phone. Small stove grease fire in Ground Floor Kitchen; family evacuated safely.', '2026-11-04T18:08:55Z'),
 (1, 'System', 'System', 'Homeowner silenced local siren via Mobile App (M-36).', '2026-11-04T18:09:04Z');
 
--- 10. HISTORY EVENTS (M-23 Recent Activity & M-40 History List)
+-- 10. HISTORY EVENTS (FD-33 History List)
 INSERT INTO history_events (id, panel_id, user_id, event_type, title, location_text, outcome_text, duration_text, details_json, created_at)
 VALUES
-(1, 1, 2, 'self_test', 'System Self-Test Passed (8/8)', 'Aslam Residence • All 3 Floors', '8/8 Sensors Passed', '14s', '{"passed":8,"failed":0,"noResponse":0,"sensors":[{"addr":"01","room":"Kitchen","result":"Passed","battery":94},{"addr":"02","room":"Living Room","result":"Passed","battery":88},{"addr":"03","room":"Garage","result":"Passed","battery":18},{"addr":"05","room":"Master Bedroom","result":"Passed","battery":98}]}', '2026-11-04T16:30:00Z'),
-(2, 1, 2, 'sensor_online', 'Sensor 03 (Garage) Back Online', 'Ground Floor → Garage', 'Restored', '18m offline', '{"addr":"03","floor":"Ground Floor","room":"Garage"}', '2026-11-04T13:15:00Z'),
-(3, 1, 2, 'panel_online', 'Panel Connected to Home Wi-Fi', 'Aslam Residence • PNL-PK-8F2A', 'Connected', '2m 10s', '{"ssid":"Aslam-Fiber-5G"}', '2026-11-03T18:20:00Z'),
-(4, 1, 2, 'fire_alarm', 'False Alarm Closed (#INC-2041)', 'Ground Floor → Kitchen (Addr 01)', 'False Alarm (Pressed 2)', '2m 05s', '{"incidentCode":"#INC-2041","floor":"Ground Floor","room":"Kitchen","addr":"01","sirenSilenced":true,"callResult":"User pressed 2 (False Alarm)"}', '2026-10-28T15:12:10Z'),
-(5, 4, 4, 'panel_offline', 'Panel Offline Detected: PNL-PK-90D1', 'Bedian Farmhouse • Lahore', 'Offline (Reminder Sent)', '26m+', '{"panelUid":"PNL-PK-90D1"}', '2026-11-04T17:42:10Z'),
-(6, 5, 5, 'self_test', 'Self-Test Completed: PNL-PK-31A0', 'Karachi Clifton • 2/2 Sensors Passed', 'Passed', '11s', '{"passed":2,"failed":0}', '2026-11-04T17:15:00Z');
+(1, 1, 2, 'fire_alarm', 'Fire Alarm Triggered', '1st Floor • Kitchen Sensor', 'Triggered', '2:14 PM', '{"floor":"1st Floor","room":"Kitchen Sensor"}', '2026-11-04T14:14:00Z'),
+(2, 1, 2, 'siren_silenced', 'Siren Silenced', 'My Home • Silenced from App', 'Silenced', '2:16 PM', '{"panel":"My Home"}', '2026-11-04T14:16:00Z'),
+(3, 1, 2, 'account', 'Low Battery (15%)', 'Ground Floor • Main Door Call Point', '15%', '11:02 AM', '{"device":"Main Door Call Point","battery":15}', '2026-11-04T11:02:00Z'),
+(4, 1, 2, 'panel_offline', 'Panel Offline', 'My Home panel disconnected from Wi-Fi', 'Offline', '8:15 PM', '{"panelUid":"AS-48210"}', '2026-11-03T20:15:00Z'),
+(5, 1, 2, 'self_test', 'System Test Passed', 'My Home • All 4 devices Passed', 'All Passed', '6:00 PM', '{"passed":4,"failed":0}', '2026-11-03T18:00:00Z'),
+(6, 1, 2, 'account', 'Device Added', '1st Floor • Guest Bedroom', 'Paired', '5:30 PM', '{"floor":"1st Floor","room":"Guest Bedroom"}', '2026-11-03T17:30:00Z');
 
 -- 11. IMMUTABLE LEGAL AUDIT LOGS (W-16)
 INSERT INTO audit_logs (actor_name, actor_role, action_type, incident_code, panel_uid, details, created_at)

@@ -14,6 +14,7 @@ const {
   writeHistoryEvent,
   createAdminNotification,
   enrichSensor,
+  getUserRoleForPanel,
 } = require('./db');
 const {
   voltageToPercentage,
@@ -21,6 +22,15 @@ const {
   getNextAvailableHexAddress,
   formatPKT,
 } = require('./utils');
+const { sendOtpEmail, sendPanelActivityEmail, isGmailConfigured } = require('./mailer');
+const { attachWebSocketBridge, formatHexPrefixed } = require('./wsBridge');
+
+function generate6DigitOtp() {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+// Will be initialized right after httpServer is created
+let wsBridge = null;
 
 // Initialize SQL schema & seed data on boot
 initDatabase(false);
@@ -29,6 +39,8 @@ const PORT = process.env.PORT || 4000;
 
 // Connected SSE clients for instant real-time updates (SYS-15)
 const sseClients = new Set();
+// Active 60-second hardware sensor pairing windows: panelId -> expiresAt timestamp
+const activePairingWindows = new Map();
 
 function broadcastUpdate(eventType = 'state_changed', payload = {}) {
   const msg = `data: ${JSON.stringify({ type: eventType, timestamp: new Date().toISOString(), payload })}\n\n`;
@@ -136,18 +148,105 @@ function getFullIncident(incidentIdOrCode) {
   };
 }
 
-// Assemble full Homeowner mobile state for a user & selected panel
+// Notify a Panel's Primary Owner via Gmail SMTP + Real-Time WebSocket whenever any operation is performed on the panel
+async function notifyPanelPrimaryOwner({ panelId, actorUserId, actionTitle, targetDetails = '' }) {
+  try {
+    const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(Number(panelId));
+    if (!panel || !panel.user_id) return;
+    const primaryOwner = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(panel.user_id));
+    if (!primaryOwner || !primaryOwner.email) return;
+
+    const actor = actorUserId ? db.prepare('SELECT * FROM users WHERE id = ?').get(Number(actorUserId)) : null;
+    const actorRole = actor ? (getUserRoleForPanel(panel.id, actor.id) || 'secondary') : 'system';
+    const actorName = actor ? actor.full_name : 'System / Hardware';
+    const actorEmail = actor ? actor.email : '';
+    const nowPkt = formatPKT(new Date().toISOString());
+
+    // Push real-time WebSocket activity banner to Primary Owner when a Secondary user modifies the panel
+    if (wsBridge && actor && Number(actor.id) !== Number(primaryOwner.id)) {
+      wsBridge.pushToUserApps(primaryOwner.id, {
+        event: 'PANEL_ACTIVITY_ALERT',
+        panel_id: panel.panel_uid,
+        panel_db_id: panel.id,
+        panel_name: panel.panel_name,
+        title: `${actionTitle} (${panel.panel_name})`,
+        body: `${targetDetails} • By ${actorName} (${actorRole.toUpperCase()})`,
+        actor_name: actorName,
+        actor_role: actorRole,
+      });
+    }
+
+    // Send real Gmail SMTP notification to the Panel's Primary Owner
+    await sendPanelActivityEmail({
+      to: primaryOwner.email,
+      primaryName: primaryOwner.full_name || 'Primary Owner',
+      panelUid: panel.panel_uid,
+      panelName: panel.panel_name,
+      actorName,
+      actorEmail,
+      actorRole,
+      actionTitle,
+      targetDetails,
+      timestampPkt: nowPkt,
+    });
+  } catch (err) {
+    console.error('[NOTIFY-PRIMARY] Error:', err.message);
+  }
+}
+
+// Assemble full Homeowner mobile state for a user & selected panel (Per-Panel Primary/Secondary/Guest Architecture)
 function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
   if (!user) return null;
 
-  const panels = db.prepare("SELECT * FROM panels WHERE user_id = ? AND status != 'Deleted' ORDER BY id ASC").all(user.id).map((p) => {
+  const cleanUserEmail = String(user.email || '').trim().toLowerCase();
+
+  // Auto-link any invited panel_members rows matching this user's email
+  if (cleanUserEmail) {
+    db.prepare(`
+      UPDATE panel_members
+      SET user_id = ?,
+          member_name = CASE WHEN member_name = '' OR member_name IS NULL THEN ? ELSE member_name END,
+          member_phone = CASE WHEN member_phone = '' OR member_phone IS NULL THEN ? ELSE member_phone END
+      WHERE LOWER(member_email) = ? AND (user_id IS NULL OR user_id != ?)
+    `).run(user.id, user.full_name || '', user.primary_phone || '', cleanUserEmail, user.id);
+  }
+
+  // Ensure all panels where user is panels.user_id also have a 'primary' row in panel_members
+  const ownedPanels = db.prepare("SELECT id FROM panels WHERE user_id = ? AND status != 'Deleted'").all(user.id);
+  for (const op of ownedPanels) {
+    db.prepare(`
+      INSERT OR IGNORE INTO panel_members (panel_id, user_id, member_email, member_name, member_phone, access_role, added_by_user_id, created_at)
+      VALUES (?, ?, ?, ?, ?, 'primary', ?, ?)
+    `).run(op.id, user.id, cleanUserEmail, user.full_name || 'Primary Owner', user.primary_phone || '', user.id, new Date().toISOString());
+  }
+
+  // Fetch all panels where user is Primary Owner OR listed in panel_members (Secondary / Guest)
+  const rawPanels = db.prepare(`
+    SELECT DISTINCT p.*
+    FROM panels p
+    LEFT JOIN panel_members pm ON pm.panel_id = p.id
+    WHERE p.status != 'Deleted'
+      AND (p.user_id = ? OR pm.user_id = ? OR LOWER(pm.member_email) = ?)
+    ORDER BY p.id ASC
+  `).all(user.id, user.id, cleanUserEmail);
+
+  const panels = rawPanels.map((p) => {
     const floorCount = db.prepare('SELECT COUNT(*) AS cnt FROM floors WHERE panel_id = ?').get(p.id).cnt;
     const sensorCount = db.prepare('SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ?').get(p.id).cnt;
     const offlineSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND status = 'Offline'").get(p.id).cnt;
     const alarmSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND status = 'In Alarm'").get(p.id).cnt;
+    const myRole = getUserRoleForPanel(p.id, user.id) || (Number(p.user_id) === Number(user.id) ? 'primary' : 'secondary');
+    const primaryOwner = p.user_id ? db.prepare('SELECT id, full_name, email, primary_phone FROM users WHERE id = ?').get(p.user_id) : null;
+    const memberCount = db.prepare('SELECT COUNT(*) AS cnt FROM panel_members WHERE panel_id = ?').get(p.id).cnt;
+
     return {
       ...p,
+      my_role: myRole,
+      primary_owner_id: p.user_id,
+      primary_owner_name: primaryOwner ? primaryOwner.full_name : user.full_name,
+      primary_owner_email: primaryOwner ? primaryOwner.email : user.email,
+      member_count: Math.max(1, memberCount),
       floor_count: floorCount,
       sensor_count: sensorCount,
       offline_sensor_count: offlineSensorCount,
@@ -157,15 +256,20 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
   });
 
   const activePanel = (requestedPanelId && panels.find((p) => p.id === Number(requestedPanelId))) || panels[0] || null;
+  const activePanelRole = activePanel ? activePanel.my_role : 'primary';
 
   let floors = [];
   let sensors = [];
+  let panelMembers = [];
   let activeIncident = null;
   let recentClearedIncident = null;
 
   if (activePanel) {
     const rawFloors = db.prepare('SELECT * FROM floors WHERE panel_id = ? ORDER BY sort_order ASC, id ASC').all(activePanel.id);
-    const rawSensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(activePanel.id).map(enrichSensor);
+    const rawSensors = db
+      .prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC')
+      .all(activePanel.id)
+      .map((s) => enrichSensor(s, activePanel.panel_uid));
 
     floors = rawFloors.map((f) => {
       const flSensors = rawSensors.filter((s) => s.floor_id === f.id);
@@ -188,6 +292,27 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
         floor_name: fl ? fl.floor_name : 'Ground Floor',
       };
     });
+
+    panelMembers = db
+      .prepare(`
+        SELECT pm.*, u.full_name AS registered_name, u.primary_phone AS registered_phone
+        FROM panel_members pm
+        LEFT JOIN users u ON u.id = pm.user_id OR LOWER(u.email) = LOWER(pm.member_email)
+        WHERE pm.panel_id = ?
+        ORDER BY CASE pm.access_role WHEN 'primary' THEN 1 WHEN 'secondary' THEN 2 ELSE 3 END, pm.id ASC
+      `)
+      .all(activePanel.id)
+      .map((m) => ({
+        id: m.id,
+        panel_id: m.panel_id,
+        user_id: m.user_id,
+        member_email: m.member_email,
+        member_name: m.registered_name || m.member_name || m.member_email,
+        member_phone: m.registered_phone || m.member_phone || '',
+        access_role: m.access_role,
+        is_self: Number(m.user_id) === Number(user.id) || String(m.member_email || '').toLowerCase() === cleanUserEmail,
+        created_pkt: formatPKT(m.created_at),
+      }));
 
     const openInc = db.prepare("SELECT id FROM incidents WHERE panel_id = ? AND status != 'Closed' ORDER BY id DESC LIMIT 1").get(activePanel.id);
     if (openInc) {
@@ -243,6 +368,8 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     },
     panels,
     activePanel,
+    activePanelRole,
+    panelMembers,
     floors,
     sensors,
     activeIncident,
@@ -581,7 +708,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/auth/signup' && method === 'POST') {
-      const { fullName, email, mobileNumber, password } = await parseBody(req);
+      const { fullName, email, mobileNumber, secondaryPhone = '', password } = await parseBody(req);
       const cleanEmail = String(email || '').trim().toLowerCase();
       if (!fullName || !cleanEmail || !mobileNumber || !password) {
         return sendJson(res, 400, { error: 'All fields are required.' });
@@ -593,17 +720,39 @@ const server = http.createServer(async (req, res) => {
 
       const now = new Date().toISOString();
       const result = db.prepare(`
-        INSERT INTO users (full_name, email, password_hash, role, primary_phone, account_status, verified, created_at, updated_at)
-        VALUES (?, ?, ?, 'user', ?, 'Inactive', 0, ?, ?)
-      `).run(fullName.trim(), cleanEmail, password, mobileNumber.trim(), now, now);
+        INSERT INTO users (full_name, email, password_hash, role, primary_phone, secondary_phone, account_status, verified, created_at, updated_at)
+        VALUES (?, ?, ?, 'user', ?, ?, 'Inactive', 0, ?, ?)
+      `).run(fullName.trim(), cleanEmail, password, mobileNumber.trim(), String(secondaryPhone || '').trim(), now, now);
 
-      const otpCode = '482910';
+      const newUserId = Number(result.lastInsertRowid);
+
+      // Register real Primary (Admin) phone and optional Secondary (Guest) phone in user_devices (FD-37)
+      db.prepare(`
+        INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, last_active_at)
+        VALUES (?, ?, ?, 'primary', 'Mobile App', ?, 1, 1, ?)
+      `).run(newUserId, `${fullName.trim()} (This Phone • Admin)`, mobileNumber.trim(), `ExponentPushToken[pri-${newUserId}]`, now);
+
+      if (secondaryPhone && String(secondaryPhone).trim()) {
+        db.prepare(`
+          INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, last_active_at)
+          VALUES (?, ?, ?, 'guest', 'Mobile App', ?, 0, 0, ?)
+        `).run(newUserId, 'Secondary Family Phone', String(secondaryPhone).trim(), `ExponentPushToken[sec-${newUserId}]`, now);
+      }
+
+      const otpCode = generate6DigitOtp();
       db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
         cleanEmail,
         otpCode,
         'signup',
         new Date(Date.now() + 10 * 60 * 1000).toISOString()
       );
+
+      const mailResult = await sendOtpEmail({
+        to: cleanEmail,
+        code: otpCode,
+        purpose: 'signup',
+        fullName: fullName.trim(),
+      });
 
       writeHistoryEvent({
         userId: result.lastInsertRowid,
@@ -616,47 +765,121 @@ const server = http.createServer(async (req, res) => {
         actorName: fullName.trim(),
         actorRole: 'Homeowner',
         actionType: 'USER_SIGNUP',
-        details: `Homeowner account created for ${cleanEmail}. Verification OTP sent.`,
+        details: `Homeowner account created for ${cleanEmail}. Verification OTP ${mailResult.sent ? 'sent via Gmail' : 'logged (Gmail SMTP not configured)'}.`,
       });
 
       return sendJson(res, 201, {
         ok: true,
-        userId: result.lastInsertRowid,
+        userId: newUserId,
         email: cleanEmail,
-        demoOtpCode: otpCode,
+        emailSent: mailResult.sent,
+        emailError: mailResult.sent ? null : mailResult.reason,
+      });
+    }
+
+    if (pathname === '/api/auth/resend-otp' && method === 'POST') {
+      const { email, purpose = 'signup' } = await parseBody(req);
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        return sendJson(res, 400, { error: 'Valid email address is required.' });
+      }
+      const user = db.prepare('SELECT full_name FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      const otpCode = generate6DigitOtp();
+      db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
+        cleanEmail,
+        otpCode,
+        purpose === 'reset' ? 'reset' : 'signup',
+        new Date(Date.now() + 10 * 60 * 1000).toISOString()
+      );
+      const mailResult = await sendOtpEmail({
+        to: cleanEmail,
+        code: otpCode,
+        purpose: purpose === 'reset' ? 'reset' : 'signup',
+        fullName: user ? user.full_name : '',
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        emailSent: mailResult.sent,
+        emailError: mailResult.sent ? null : mailResult.reason,
       });
     }
 
     if (pathname === '/api/auth/verify-otp' && method === 'POST') {
       const { email, code } = await parseBody(req);
       const cleanEmail = String(email || '').trim().toLowerCase();
-      if (!code || String(code).trim().length !== 6) {
+      const cleanCode = String(code || '').trim();
+      if (!cleanCode || cleanCode.length !== 6) {
         return sendJson(res, 400, { error: 'Please enter a valid 6-digit verification code.' });
       }
-      if (String(code).trim() === '000000') {
-        return sendJson(res, 400, { error: 'Invalid or expired OTP code. Please try again or tap Resend.' });
+      const latestOtp = db
+        .prepare("SELECT * FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'signup' ORDER BY id DESC LIMIT 1")
+        .get(cleanEmail);
+
+      if (!latestOtp || latestOtp.code !== cleanCode) {
+        return sendJson(res, 400, { error: 'Invalid verification code. Please check your Gmail and try again.' });
       }
+      if (new Date(latestOtp.expires_at).getTime() < Date.now()) {
+        return sendJson(res, 400, { error: 'Verification code has expired. Tap Resend Code to get a new one.' });
+      }
+
       db.prepare('UPDATE users SET verified = 1 WHERE LOWER(email) = ?').run(cleanEmail);
       const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
-      return sendJson(res, 200, { ok: true, user });
+      broadcastUpdate('user_verified', { userId: user ? user.id : null });
+      return sendJson(res, 200, {
+        ok: true,
+        user,
+        bootstrap: user ? getHomeownerBootstrap(user.id) : null,
+      });
     }
 
     if (pathname === '/api/auth/forgot-password' && method === 'POST') {
       const { email } = await parseBody(req);
-      // US-AUTH-08: Same message shown whether or not the email exists
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      let emailSent = false;
+      let emailError = null;
+      if (user) {
+        const otpCode = generate6DigitOtp();
+        db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
+          cleanEmail,
+          otpCode,
+          'reset',
+          new Date(Date.now() + 10 * 60 * 1000).toISOString()
+        );
+        const mailResult = await sendOtpEmail({
+          to: cleanEmail,
+          code: otpCode,
+          purpose: 'reset',
+          fullName: user.full_name,
+        });
+        emailSent = mailResult.sent;
+        emailError = mailResult.sent ? null : mailResult.reason;
+      }
       return sendJson(res, 200, {
         ok: true,
-        message: `If an account exists for ${email || 'that address'}, a 6-digit reset code has been sent.`,
-        demoOtpCode: '482910',
+        emailSent,
+        emailError,
+        message: `If an account exists for ${cleanEmail || 'that address'}, a 6-digit reset code has been sent.`,
       });
     }
 
     if (pathname === '/api/auth/reset-password' && method === 'POST') {
-      const { email, newPassword } = await parseBody(req);
+      const { email, code, newPassword } = await parseBody(req);
       if (!newPassword || newPassword.length < 8) {
         return sendJson(res, 400, { error: 'Password must be at least 8 characters with letters and numbers.' });
       }
       const cleanEmail = String(email || '').trim().toLowerCase();
+      if (code) {
+        const latestOtp = db
+          .prepare("SELECT * FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'reset' ORDER BY id DESC LIMIT 1")
+          .get(cleanEmail);
+        if (!latestOtp || latestOtp.code !== String(code).trim()) {
+          return sendJson(res, 400, { error: 'Invalid reset code. Please check your Gmail and try again.' });
+        }
+        if (new Date(latestOtp.expires_at).getTime() < Date.now()) {
+          return sendJson(res, 400, { error: 'Reset code has expired. Request a new code.' });
+        }
+      }
       db.prepare('UPDATE users SET password_hash = ?, failed_login_attempts = 0 WHERE LOWER(email) = ?').run(newPassword, cleanEmail);
       writeAuditLog({
         actorName: cleanEmail || 'User',
@@ -736,51 +959,137 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getHomeownerBootstrap(userId));
     }
 
-    // Link or Replace Panel (M-15..M-18, M-22, US-PNL-02..05, US-PNL-09, SYS-09)
+    // Check Panel Connection Status during 60s Pairing Handshake (FD-12 / US-12..13)
+    // Strictly validates against official Alert Shepherd Panel IDs (ASPNL000000, ASPNL000001, etc.)
+    if (pathname === '/api/panels/check-connection' && method === 'POST') {
+      const { panelUid, userId = null } = await parseBody(req);
+      const cleanUid = String(panelUid || '').trim().toUpperCase();
+      if (!cleanUid || !/^(ASPNL\d{6,}|(?:AS|PNL)-[A-Z0-9-]+|0X[0-9A-F]{2,8})$/.test(cleanUid)) {
+        return sendJson(res, 400, {
+          error: 'Invalid Alert Shepherd Panel ID (expected format: ASPNL000000). Please scan the 3rd-Step QR code on your panel.',
+        });
+      }
+      let existing = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
+      if (!existing && /^ASPNL\d{6,}$/.test(cleanUid)) {
+        const nowIso = new Date().toISOString();
+        const ins = db
+          .prepare(`
+            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
+          `)
+          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
+        existing = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
+      }
+      if (!existing) {
+        return sendJson(res, 404, {
+          error: `Panel "${cleanUid}" is not a registered Alert Shepherd hardware panel.`,
+          notFound: true,
+        });
+      }
+      if (existing.user_id && userId && existing.user_id !== Number(userId) && existing.status !== 'Deleted') {
+        return sendJson(res, 409, {
+          error: `Panel "${cleanUid}" is already linked to another homeowner account.`,
+          alreadyRegistered: true,
+        });
+      }
+      if (existing.status === 'Offline') {
+        return sendJson(res, 200, { ok: true, panelUid: cleanUid, online: false, status: 'Offline' });
+      }
+      return sendJson(res, 200, { ok: true, panelUid: cleanUid, online: true, status: existing.status });
+    }
+
+    // Link or Replace Panel (FD-10..FD-14, US-10..14) — Strictly registered hardware panels only
     if (pathname === '/api/panels/link' && method === 'POST') {
       const {
         userId = 2,
         panelUid,
         panelName,
+        streetAddress = '',
+        city = 'Lahore',
+        latitude = 31.4697,
+        longitude = 74.4111,
         replacePanelId = null,
         copyLayout = false,
       } = await parseBody(req);
 
       const cleanUid = String(panelUid || '').trim().toUpperCase();
-      if (!cleanUid || !/^PNL-[A-Z0-9-]+$/.test(cleanUid)) {
-        return sendJson(res, 400, { error: 'Invalid Panel ID format. Expected format: PNL-PK-XXXX' });
+      if (!cleanUid || !/^(ASPNL\d{6,}|(?:AS|PNL)-[A-Z0-9-]+|0X[0-9A-F]{2,8})$/.test(cleanUid)) {
+        return sendJson(res, 400, { error: 'Invalid Panel ID format. Expected format: ASPNL000000' });
       }
 
       let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
-      if (panel && panel.user_id && panel.user_id !== Number(userId) && panel.status !== 'Deleted') {
+      if (!panel && /^ASPNL\d{6,}$/.test(cleanUid)) {
+        const nowIso = new Date().toISOString();
+        const ins = db
+          .prepare(`
+            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
+          `)
+          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
+        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
+      }
+      if (!panel) {
+        return sendJson(res, 404, {
+          error: `Panel "${cleanUid}" is not registered in the Alert Shepherd hardware registry.`,
+          notFound: true,
+        });
+      }
+      if (panel.user_id && panel.user_id !== Number(userId) && panel.status !== 'Deleted') {
         return sendJson(res, 409, {
-          error: `Panel ${cleanUid} is already registered to another homeowner account. Contact Support (M-50) if you purchased this property.`,
+          error: `Panel ${cleanUid} is already registered to another homeowner account.`,
           alreadyRegistered: true,
+        });
+      }
+      if (panel.status === 'Offline') {
+        return sendJson(res, 400, {
+          error: `Panel ${cleanUid} is currently offline. Connect it to Wi-Fi before pairing.`,
+          offline: true,
         });
       }
 
       const linkAddress32Bit = generate32BitLinkAddress();
       const now = new Date().toISOString();
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(userId));
-      const finalName = (panelName && panelName.trim()) || (user && user.location_name) || 'Main Residence Panel';
+      const finalName = (panelName && panelName.trim()) || (user && user.location_name) || 'My Home';
+      const finalStreet = (streetAddress && streetAddress.trim()) || (user && user.street_address) || '';
+      const finalCity = (city && city.trim()) || (user && user.city) || 'Lahore';
 
-      if (!panel) {
-        const resInsert = db.prepare(`
-          INSERT INTO panels (panel_uid, user_id, panel_name, link_address_32bit, status, wifi_ssid, last_seen_at, created_at)
-          VALUES (?, ?, ?, ?, 'Working', 'Home-Fiber-5G', ?, ?)
-        `).run(cleanUid, Number(userId), finalName, linkAddress32Bit, now, now);
-        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(resInsert.lastInsertRowid);
-      } else {
+      db.prepare(`
+        UPDATE panels
+        SET user_id = ?, panel_name = ?, street_address = ?, city = ?, latitude = ?, longitude = ?, link_address_32bit = ?, status = 'Working', last_seen_at = ?
+        WHERE id = ?
+      `).run(Number(userId), finalName, finalStreet, finalCity, Number(latitude), Number(longitude), linkAddress32Bit, now, panel.id);
+      panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panel.id);
+
+      // Register the linking user as the Primary Owner of this panel in panel_members
+      if (user && user.email) {
+        db.prepare("DELETE FROM panel_members WHERE panel_id = ? AND access_role = 'primary'").run(panel.id);
         db.prepare(`
-          UPDATE panels
-          SET user_id = ?, panel_name = ?, link_address_32bit = ?, status = CASE WHEN status = 'Offline' THEN 'Offline' ELSE 'Working' END, last_seen_at = ?
-          WHERE id = ?
-        `).run(Number(userId), finalName, linkAddress32Bit, now, panel.id);
-        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panel.id);
+          INSERT OR REPLACE INTO panel_members (panel_id, user_id, member_email, member_name, member_phone, access_role, added_by_user_id, created_at)
+          VALUES (?, ?, ?, ?, ?, 'primary', ?, ?)
+        `).run(
+          panel.id,
+          user.id,
+          String(user.email).trim().toLowerCase(),
+          user.full_name || 'Primary Owner',
+          user.primary_phone || '',
+          user.id,
+          now
+        );
       }
 
-      // Ensure user account status is Active once a panel is linked (US-ADM-17)
-      db.prepare("UPDATE users SET account_status = 'Active' WHERE id = ?").run(Number(userId));
+      // Ensure user account status is Active & sync address/city to customer record for Admin Console (US-ADM-17)
+      db.prepare(`
+        UPDATE users
+        SET account_status = 'Active',
+            location_name = CASE WHEN location_name = '' OR location_name IS NULL THEN ? ELSE location_name END,
+            street_address = ?,
+            city = ?,
+            latitude = ?,
+            longitude = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(finalName, finalStreet, finalCity, Number(latitude), Number(longitude), now, Number(userId));
 
       // M-22: Copy floors & sensor room labels from replaced panel if requested
       if (replacePanelId && copyLayout) {
@@ -795,16 +1104,17 @@ const server = http.createServer(async (req, res) => {
           const oldSensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? AND floor_id = ?').all(Number(replacePanelId), ofl.id);
           for (const os of oldSensors) {
             db.prepare(`
-              INSERT OR IGNORE INTO sensors (panel_id, floor_id, hex_address, room_name, status, battery_voltage, battery_percent, last_test_result, last_updated_at)
-              VALUES (?, ?, ?, ?, 'Online', ?, ?, 'Passed', ?)
-            `).run(panel.id, newFloorId, os.hex_address, os.room_name, os.battery_voltage, os.battery_percent, now);
+              INSERT OR IGNORE INTO sensors (panel_id, floor_id, hex_address, room_name, device_type, status, battery_voltage, battery_percent, last_test_result, last_updated_at)
+              VALUES (?, ?, ?, ?, ?, 'Online', ?, ?, 'Passed', ?)
+            `).run(panel.id, newFloorId, os.hex_address, os.room_name, os.device_type || 'smoke', os.battery_voltage, os.battery_percent, now);
           }
         }
       } else {
-        // Ensure at least Ground Floor exists on a newly linked panel
+        // Ensure 1st Floor and Ground Floor exist on a newly linked panel
         const existingFloors = db.prepare('SELECT COUNT(*) AS cnt FROM floors WHERE panel_id = ?').get(panel.id).cnt;
         if (existingFloors === 0) {
-          db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 1)').run(panel.id, 'Ground Floor');
+          db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 1)').run(panel.id, '1st Floor');
+          db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 2)').run(panel.id, 'Ground Floor');
         }
       }
 
@@ -812,8 +1122,8 @@ const server = http.createServer(async (req, res) => {
         panelId: panel.id,
         userId: Number(userId),
         eventType: 'account',
-        title: `Panel Linked (${cleanUid} • ${finalName})`,
-        locationText: `32-Bit Link Address: ${linkAddress32Bit}`,
+        title: `Panel Paired (${finalName} • ${finalCity})`,
+        locationText: `${cleanUid} • ${finalStreet}`,
       });
 
       writeAuditLog({
@@ -821,7 +1131,7 @@ const server = http.createServer(async (req, res) => {
         actorRole: 'Homeowner',
         actionType: 'PANEL_LINKED',
         panelUid: cleanUid,
-        details: `Linked panel ${cleanUid} (${finalName}) with 32-bit link address ${linkAddress32Bit}.`,
+        details: `Linked panel ${cleanUid} (${finalName}, ${finalCity}) with 32-bit link address ${linkAddress32Bit}.`,
       });
 
       broadcastUpdate('panel_linked', { panelId: panel.id });
@@ -833,19 +1143,80 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Rename or Remove Panel (M-20 / M-21)
-    if (pathname.startsWith('/api/panels/') && (method === 'PUT' || method === 'DELETE')) {
+    // Factory Reset Panel (FD-18 / US-18)
+    if (pathname.match(/^\/api\/panels\/\d+\/factory-reset$/) && method === 'POST') {
+      const panelId = Number(pathname.split('/')[3]);
+      const { userId = 2 } = await parseBody(req);
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
+      if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
+
+      db.prepare('DELETE FROM sensors WHERE panel_id = ?').run(panelId);
+      db.prepare('DELETE FROM floors WHERE panel_id = ?').run(panelId);
+      db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 1)').run(panelId, '1st Floor');
+      db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 2)').run(panelId, 'Ground Floor');
+
+      writeHistoryEvent({
+        panelId: panel.id,
+        userId: Number(userId),
+        eventType: 'account',
+        title: `Panel Factory Reset (${panel.panel_name})`,
+        locationText: `${panel.panel_name} • All paired devices cleared`,
+        outcomeText: 'Reset',
+      });
+
+      writeAuditLog({
+        actorName: 'Homeowner',
+        actorRole: 'Homeowner',
+        actionType: 'PANEL_FACTORY_RESET',
+        panelUid: panel.panel_uid,
+        details: `Factory reset executed on panel ${panel.panel_uid} (${panel.panel_name}); all paired devices cleared.`,
+      });
+
+      notifyPanelPrimaryOwner({
+        panelId: panel.id,
+        actorUserId: Number(userId),
+        actionTitle: 'Panel Factory Reset Executed',
+        targetDetails: `All paired sensors & floors on ${panel.panel_name} (${panel.panel_uid}) were reset`,
+      });
+
+      broadcastUpdate('panel_factory_reset', { panelId });
+      return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));
+    }
+
+    // Rename, Update Details or Remove Panel (FD-14 / FD-17 / FD-18)
+    if (pathname.startsWith('/api/panels/') && !pathname.includes('/members') && (method === 'PUT' || method === 'DELETE')) {
       const parts = pathname.split('/').filter(Boolean);
       const panelId = Number(parts[2]);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
 
       if (method === 'PUT' && parts.length === 3) {
-        const { panelName, userId = 2 } = await parseBody(req);
+        const { panelName, streetAddress, city, latitude, longitude, userId = 2 } = await parseBody(req);
         if (!panelName || !panelName.trim()) {
           return sendJson(res, 400, { error: 'Panel name cannot be empty.' });
         }
-        db.prepare('UPDATE panels SET panel_name = ? WHERE id = ?').run(panelName.trim(), panelId);
+        db.prepare(`
+          UPDATE panels
+          SET panel_name = ?,
+              street_address = COALESCE(?, street_address),
+              city = COALESCE(?, city),
+              latitude = COALESCE(?, latitude),
+              longitude = COALESCE(?, longitude)
+          WHERE id = ?
+        `).run(
+          panelName.trim(),
+          streetAddress ? streetAddress.trim() : null,
+          city ? city.trim() : null,
+          latitude !== undefined ? Number(latitude) : null,
+          longitude !== undefined ? Number(longitude) : null,
+          panelId
+        );
+        notifyPanelPrimaryOwner({
+          panelId,
+          actorUserId: Number(userId),
+          actionTitle: 'Panel Settings Updated',
+          targetDetails: `Name: ${panelName.trim()}${city ? ' • City: ' + city.trim() : ''}${streetAddress ? ' • Address: ' + streetAddress.trim() : ''}`,
+        });
         broadcastUpdate('panel_updated', { panelId });
         return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));
       }
@@ -872,7 +1243,140 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Run System Self-Test (M-35 / US-TST-01 / SYS-12)
+    // 3rd QR Pairing URL & Firmware WebSocket / HTTPS Info (GET /pair/:panelUid & /api/panels/:uid/pairing-info)
+    if ((pathname.startsWith('/pair/') || pathname.match(/^\/api\/panels\/[^/]+\/pairing-info$/)) && method === 'GET') {
+      const uid = pathname.startsWith('/pair/')
+        ? decodeURIComponent(pathname.slice('/pair/'.length)).trim().toUpperCase()
+        : decodeURIComponent(pathname.split('/')[3]).trim().toUpperCase();
+      let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(uid);
+      if (!panel && /^ASPNL\d{6,}$/.test(uid)) {
+        const nowIso = new Date().toISOString();
+        const ins = db
+          .prepare(`
+            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
+          `)
+          .run(uid, `Alert Shepherd (${uid})`, nowIso, nowIso);
+        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
+      }
+      if (!panel) return sendJson(res, 404, { error: `Panel "${uid}" not found in hardware registry.` });
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const isHttps = forwardedProto === 'https' || /^https:\/\//i.test(process.env.PUBLIC_BASE_URL || '');
+      const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
+      const httpBase = (process.env.PUBLIC_BASE_URL || `${isHttps ? 'https' : 'http'}://${host}`).replace(/\/+$/, '');
+      const wsBase = httpBase.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+      return sendJson(res, 200, {
+        ok: true,
+        panel_id: panel.panel_uid,
+        panel_name: panel.panel_name,
+        status: panel.status,
+        ws_panel_url: `${wsBase}/ws?role=panel&panel_id=${encodeURIComponent(panel.panel_uid)}`,
+        https_firmware_event_url: `${httpBase}/api/firmware/event`,
+        pairing_qr_url: `${httpBase}/pair/${encodeURIComponent(panel.panel_uid)}`,
+        qr_step3_payload: `${httpBase}/pair/${encodeURIComponent(panel.panel_uid)}`,
+        ws_connected: wsBridge ? wsBridge.isPanelConnected(panel.id) : false,
+      });
+    }
+
+    // HTTPS REST Firmware Event Bridge (Alternative to WebSocket for ESP32 HTTPS POST)
+    // Allows panel firmware to POST events (SENSOR_PAIRED, ALARM_TRIGGERED, PAIRING_MODE_ACTIVE, PAIRING_TIMEOUT, HEARTBEAT)
+    // to https://<domain>/api/firmware/event with { "panel_id": "ASPNL000000", "event": "SENSOR_PAIRED", "sensor_address": "0x01" }
+    if (pathname === '/api/firmware/event' && method === 'POST') {
+      const body = await parseBody(req);
+      const cleanUid = String(body.panel_id || body.panelUid || '').trim().toUpperCase();
+      if (!cleanUid) {
+        return sendJson(res, 400, { error: 'panel_id is required (e.g. ASPNL000000)' });
+      }
+      let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
+      if (!panel && /^ASPNL\d{6,}$/.test(cleanUid)) {
+        const nowIso = new Date().toISOString();
+        const ins = db
+          .prepare(`
+            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
+          `)
+          .run(cleanUid, `Panel ${cleanUid}`, nowIso, nowIso);
+        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
+      }
+      if (!panel) {
+        return sendJson(res, 404, { error: `Panel "${cleanUid}" not found in hardware registry.` });
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare("UPDATE panels SET status = CASE WHEN status = 'Offline' THEN 'Working' ELSE status END, offline_since = NULL, last_seen_at = ? WHERE id = ?").run(
+        nowIso,
+        panel.id
+      );
+
+      const ev = String(body.event || 'HEARTBEAT').toUpperCase();
+      const pairingActive = activePairingWindows.has(panel.id) && activePairingWindows.get(panel.id) > Date.now();
+
+      if (ev === 'SENSOR_PAIRED' && wsBridge) {
+        const result = wsBridge.handleSensorPairedEvent(panel, body);
+        if (!result.ok) return sendJson(res, 400, result);
+        activePairingWindows.delete(panel.id);
+        return sendJson(res, 200, { ok: true, ...result.eventPayload, pending_cmd: 'EXIT_PAIRING_MODE' });
+      }
+      if (ev === 'ALARM_TRIGGERED' && wsBridge) {
+        const result = wsBridge.handleAlarmTriggeredEvent(panel, body);
+        activePairingWindows.delete(panel.id);
+        return sendJson(res, 200, { ok: true, ...result.eventPayload });
+      }
+      if (ev === 'PAIRING_MODE_ACTIVE' && wsBridge && panel.user_id) {
+        wsBridge.pushToUserApps(panel.user_id, {
+          event: 'PAIRING_MODE_ACTIVE',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          expires_in: Number(body.expires_in || 60),
+        });
+      }
+      if (ev === 'PAIRING_TIMEOUT' && wsBridge && panel.user_id) {
+        activePairingWindows.delete(panel.id);
+        wsBridge.pushToUserApps(panel.user_id, {
+          event: 'PAIRING_TIMEOUT',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+        });
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        panel_id: panel.panel_uid,
+        status: panel.status,
+        pairing_mode_requested: pairingActive,
+        pending_cmd: pairingActive ? 'ENTER_PAIRING_MODE' : 'NORMAL_MODE',
+        server_time: Math.floor(Date.now() / 1000),
+      });
+    }
+
+    // Start 60s Hardware Sensor Pairing Mode on Panel (FD-20 / US-20 — CMD: ENTER_PAIRING_MODE)
+    if (pathname.match(/^\/api\/panels\/\d+\/pairing-mode$/) && method === 'POST') {
+      const panelId = Number(pathname.split('/')[3]);
+      const { userId = null, timeout_sec = 60 } = await parseBody(req);
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
+      if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
+      if (panel.status === 'Offline') {
+        return sendJson(res, 400, { error: 'Panel is offline. Connect panel to Wi-Fi before pairing devices.' });
+      }
+      const expiresAt = Date.now() + Number(timeout_sec || 60) * 1000;
+      activePairingWindows.set(panelId, expiresAt);
+      const wsResult = wsBridge
+        ? wsBridge.startPairingSession(panel, Number(timeout_sec || 60), userId)
+        : { ok: true, panelId, panelUid: panel.panel_uid, expires_in: Number(timeout_sec || 60) };
+      return sendJson(res, 200, { ...wsResult, expiresAt });
+    }
+
+    // Exit Hardware Sensor Pairing Mode on Panel (CMD: EXIT_PAIRING_MODE)
+    if (pathname.match(/^\/api\/panels\/\d+\/exit-pairing-mode$/) && method === 'POST') {
+      const panelId = Number(pathname.split('/')[3]);
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
+      if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
+      activePairingWindows.delete(panelId);
+      if (wsBridge) wsBridge.exitPairingSession(panel);
+      return sendJson(res, 200, { ok: true, panelId, panelUid: panel.panel_uid });
+    }
+
+    // Run System Self-Test (FD-27..28 / US-27..28 / SYS-12)
     if (pathname.match(/^\/api\/panels\/\d+\/self-test$/) && method === 'POST') {
       const panelId = Number(pathname.split('/')[3]);
       const { userId = 2 } = await parseBody(req);
@@ -884,6 +1388,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       const sensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(panelId);
+      if (sensors.length === 0) {
+        return sendJson(res, 400, {
+          error: 'No paired sensors or call points found on this panel. Pair at least one device before running a test.',
+          noSensors: true,
+        });
+      }
       const now = new Date().toISOString();
       const results = [];
       let passedCount = 0;
@@ -936,6 +1446,13 @@ const server = http.createServer(async (req, res) => {
         actionType: 'SELF_TEST_EXECUTED',
         panelUid: panel.panel_uid,
         details: `Self-test completed on ${panel.panel_uid}: ${passedCount}/${sensors.length} passed. Battery voltages updated (SYS-08). Emergency dispatch suppressed per SYS-12.`,
+      });
+
+      notifyPanelPrimaryOwner({
+        panelId: panel.id,
+        actorUserId: Number(userId),
+        actionTitle: 'System Self-Test Executed on Panel',
+        targetDetails: `${passedCount}/${sensors.length} Devices Passed on ${panel.panel_name} (${panel.panel_uid})`,
       });
 
       broadcastUpdate('self_test_completed', { panelId });
@@ -1009,47 +1526,65 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Sensor Pairing & CRUD (M-28..M-34 / US-SNS-01..11 / SYS-08..10)
+    // Sensor / Call Point Pairing & CRUD (FD-20..FD-26 / US-20..26)
     if (pathname === '/api/sensors/pair' && method === 'POST') {
       const {
         userId = 2,
         panelId = 1,
         floorId,
+        floorName,
         roomName,
+        deviceType = 'smoke',
         pairedVia = 'app',
       } = await parseBody(req);
 
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(Number(panelId));
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
       if (panel.status === 'Offline') {
-        return sendJson(res, 400, { error: 'Panel is offline. Reconnect panel to Wi-Fi before pairing a sensor.' });
+        return sendJson(res, 400, { error: 'Panel is offline. Reconnect panel to Wi-Fi before pairing a device.' });
       }
 
       const existingAddresses = db.prepare('SELECT hex_address FROM sensors WHERE panel_id = ?').all(panel.id).map((r) => r.hex_address);
       if (existingAddresses.length >= 254) {
         return sendJson(res, 400, {
-          error: 'Maximum hardware limit reached: All 254 addresses (01 to FE) are already in use on this panel (US-SNS-07).',
+          error: 'Maximum hardware limit reached: All 254 addresses (01 to FE) are already in use on this panel.',
           limitReached: true,
         });
       }
 
       const nextHex = getNextAvailableHexAddress(existingAddresses);
-      const targetFloor = floorId
-        ? db.prepare('SELECT * FROM floors WHERE id = ?').get(Number(floorId))
-        : db.prepare('SELECT * FROM floors WHERE panel_id = ? ORDER BY sort_order ASC LIMIT 1').get(panel.id);
+      let targetFloor = null;
+      if (floorName && String(floorName).trim()) {
+        const cleanFloor = String(floorName).trim();
+        targetFloor = db.prepare('SELECT * FROM floors WHERE panel_id = ? AND LOWER(floor_name) = ?').get(panel.id, cleanFloor.toLowerCase());
+        if (!targetFloor) {
+          const maxOrd = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS maxOrd FROM floors WHERE panel_id = ?').get(panel.id).maxOrd;
+          const insFl = db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, ?)').run(panel.id, cleanFloor, maxOrd + 1);
+          targetFloor = db.prepare('SELECT * FROM floors WHERE id = ?').get(insFl.lastInsertRowid);
+        }
+      } else if (floorId) {
+        targetFloor = db.prepare('SELECT * FROM floors WHERE id = ?').get(Number(floorId));
+      }
+      if (!targetFloor) {
+        targetFloor = db.prepare('SELECT * FROM floors WHERE panel_id = ? ORDER BY sort_order ASC LIMIT 1').get(panel.id);
+      }
+
+      const rawType = String(deviceType || 'smoke').toLowerCase();
+      const normType = rawType.includes('call') ? 'call' : rawType.includes('gas') ? 'gas' : 'smoke';
 
       const initialVoltage = 3.27;
-      const initialPct = voltageToPercentage(initialVoltage);
+      const initialPct = 100;
       const now = new Date().toISOString();
 
       const resInsert = db.prepare(`
-        INSERT INTO sensors (panel_id, floor_id, hex_address, room_name, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at)
-        VALUES (?, ?, ?, ?, 'Online', ?, ?, 'Passed', ?, ?)
+        INSERT INTO sensors (panel_id, floor_id, hex_address, room_name, device_type, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at)
+        VALUES (?, ?, ?, ?, ?, 'Online', ?, ?, 'Passed', ?, ?)
       `).run(
         panel.id,
         targetFloor ? targetFloor.id : null,
         nextHex,
         roomName && roomName.trim() ? roomName.trim() : null,
+        normType,
         initialVoltage,
         initialPct,
         pairedVia,
@@ -1057,12 +1592,28 @@ const server = http.createServer(async (req, res) => {
       );
 
       const newSensor = enrichSensor(db.prepare('SELECT * FROM sensors WHERE id = ?').get(resInsert.lastInsertRowid));
+      writeHistoryEvent({
+        panelId: panel.id,
+        userId: Number(userId),
+        eventType: 'account',
+        title: 'Device Added',
+        locationText: `${targetFloor ? targetFloor.floor_name : '1st Floor'} • ${newSensor.display_name}`,
+        outcomeText: newSensor.device_type_label,
+      });
+
       writeAuditLog({
         actorName: pairedVia === 'physical_button' ? 'Panel Hardware Switch' : 'Homeowner App',
         actorRole: 'Homeowner',
         actionType: 'SENSOR_PAIRED',
         panelUid: panel.panel_uid,
-        details: `Sensor Addr ${nextHex} paired (${newSensor.display_name}) on ${targetFloor ? targetFloor.floor_name : 'Ground Floor'} • Initial battery ${initialVoltage}V (${initialPct}%).`,
+        details: `${newSensor.device_type_label} (${newSensor.display_name} • ${newSensor.sensor_uid}) paired on ${targetFloor ? targetFloor.floor_name : '1st Floor'} • Battery ${initialPct}%.`,
+      });
+
+      notifyPanelPrimaryOwner({
+        panelId: panel.id,
+        actorUserId: Number(userId),
+        actionTitle: 'New Sensor / Device Added to Panel',
+        targetDetails: `${newSensor.display_name} (${newSensor.device_type_label}) • Combined ID: ${newSensor.sensor_uid} • Floor: ${targetFloor ? targetFloor.floor_name : '1st Floor'}`,
       });
 
       broadcastUpdate('sensor_paired', { sensor: newSensor });
@@ -1070,7 +1621,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         sensor: {
           ...newSensor,
-          floor_name: targetFloor ? targetFloor.floor_name : 'Ground Floor',
+          floor_name: targetFloor ? targetFloor.floor_name : '1st Floor',
         },
         bootstrap: getHomeownerBootstrap(Number(userId), panel.id),
       });
@@ -1079,15 +1630,40 @@ const server = http.createServer(async (req, res) => {
     if (pathname.startsWith('/api/sensors/') && (method === 'PUT' || method === 'DELETE')) {
       const sensorId = Number(pathname.split('/')[3]);
       const sensor = db.prepare('SELECT * FROM sensors WHERE id = ?').get(sensorId);
-      if (!sensor) return sendJson(res, 404, { error: 'Sensor not found' });
+      if (!sensor) return sendJson(res, 404, { error: 'Device not found' });
 
       if (method === 'PUT') {
-        const { userId = 2, roomName, floorId } = await parseBody(req);
+        const { userId = 2, roomName, floorId, floorName, deviceType } = await parseBody(req);
         if (!roomName || !roomName.trim()) {
-          return sendJson(res, 400, { error: 'Room name is required.' });
+          return sendJson(res, 400, { error: 'Device name is required.' });
         }
-        db.prepare('UPDATE sensors SET room_name = ?, floor_id = COALESCE(?, floor_id), last_updated_at = ? WHERE id = ?')
-          .run(roomName.trim(), floorId ? Number(floorId) : null, new Date().toISOString(), sensorId);
+
+        let nextFloorId = floorId ? Number(floorId) : sensor.floor_id;
+        if (floorName && String(floorName).trim()) {
+          const cleanFloor = String(floorName).trim();
+          let targetFloor = db.prepare('SELECT * FROM floors WHERE panel_id = ? AND LOWER(floor_name) = ?').get(sensor.panel_id, cleanFloor.toLowerCase());
+          if (!targetFloor) {
+            const maxOrd = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS maxOrd FROM floors WHERE panel_id = ?').get(sensor.panel_id).maxOrd;
+            const insFl = db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, ?)').run(sensor.panel_id, cleanFloor, maxOrd + 1);
+            targetFloor = db.prepare('SELECT * FROM floors WHERE id = ?').get(insFl.lastInsertRowid);
+          }
+          if (targetFloor) nextFloorId = targetFloor.id;
+        }
+
+        const rawType = deviceType ? String(deviceType).toLowerCase() : (sensor.device_type || 'smoke');
+        const normType = rawType.includes('call') ? 'call' : rawType.includes('gas') ? 'gas' : 'smoke';
+
+        db.prepare('UPDATE sensors SET room_name = ?, floor_id = COALESCE(?, floor_id), device_type = ?, last_updated_at = ? WHERE id = ?')
+          .run(roomName.trim(), nextFloorId, normType, new Date().toISOString(), sensorId);
+
+        const updatedEnriched = enrichSensor(db.prepare('SELECT * FROM sensors WHERE id = ?').get(sensorId));
+        const flRow = nextFloorId ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(nextFloorId) : null;
+        notifyPanelPrimaryOwner({
+          panelId: sensor.panel_id,
+          actorUserId: Number(userId),
+          actionTitle: 'Sensor / Device Edited on Panel',
+          targetDetails: `${updatedEnriched.display_name} (${updatedEnriched.device_type_label}) • Combined ID: ${updatedEnriched.sensor_uid} • Floor: ${flRow ? flRow.floor_name : '1st Floor'}`,
+        });
 
         broadcastUpdate('sensor_updated', { sensorId });
         return sendJson(res, 200, getHomeownerBootstrap(Number(userId), sensor.panel_id));
@@ -1095,7 +1671,24 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'DELETE') {
         const { userId = 2 } = await parseBody(req);
+        const deletingEnriched = enrichSensor(sensor);
+        const flRow = sensor.floor_id ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensor.floor_id) : null;
+        // Send CMD: RESET_SENSOR over WebSocket so panel transmits RF 'R' (0x52) to wipe sensor NVM
+        if (wsBridge && sensor.hex_address) {
+          wsBridge.sendCommandToPanel(sensor.panel_id, {
+            cmd: 'RESET_SENSOR',
+            panel_id: sensor.panel_id,
+            sensor_address: formatHexPrefixed(sensor.hex_address),
+            timestamp: Math.floor(Date.now() / 1000),
+          });
+        }
         db.prepare('DELETE FROM sensors WHERE id = ?').run(sensorId);
+        notifyPanelPrimaryOwner({
+          panelId: sensor.panel_id,
+          actorUserId: Number(userId),
+          actionTitle: 'Sensor / Device Removed from Panel',
+          targetDetails: `Removed ${deletingEnriched.display_name} (${deletingEnriched.device_type_label}) • Combined ID: ${deletingEnriched.sensor_uid} • Floor: ${flRow ? flRow.floor_name : '1st Floor'}`,
+        });
         broadcastUpdate('sensor_deleted', { sensorId });
         return sendJson(res, 200, getHomeownerBootstrap(Number(userId), sensor.panel_id));
       }
@@ -1135,6 +1728,28 @@ const server = http.createServer(async (req, res) => {
         details: `Homeowner silenced local panel siren via Mobile App on ${inc.incident_code}.`,
       });
 
+      // Forward CMD: SILENCE_SIREN to physical panel & notify all logged-in family phones over WebSocket
+      if (wsBridge) {
+        wsBridge.sendCommandToPanel(inc.panel_id, {
+          cmd: 'SILENCE_SIREN',
+          panel_id: panel ? panel.panel_uid : inc.panel_id,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+        wsBridge.pushToPanelMembers(inc.panel_id, {
+          event: 'SIREN_SILENCED',
+          incident_id: incidentId,
+          panel_id: panel ? panel.panel_uid : inc.panel_id,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+      }
+
+      notifyPanelPrimaryOwner({
+        panelId: inc.panel_id,
+        actorUserId: Number(userId),
+        actionTitle: 'Alarm Siren Silenced from App',
+        targetDetails: `Incident ${inc.incident_code} siren silenced on panel ${panel ? panel.panel_uid : inc.panel_id}`,
+      });
+
       broadcastUpdate('siren_silenced', { incidentId });
       return sendJson(res, 200, {
         ok: true,
@@ -1143,7 +1758,139 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Remove Logged-in Family Device (M-46 / US-SET-04)
+    // ========================================================================
+    // PER-PANEL USERS & ACCESS (Primary Owner, Multiple Secondary Users & Guests per Panel — FD-37)
+    // Example: User A is Primary on Panel 1 & Secondary on Panel 2; User B is Secondary on Panel 1
+    // ========================================================================
+    if (pathname.match(/^\/api\/panels\/\d+\/members$/) && method === 'POST') {
+      const panelId = Number(pathname.split('/')[3]);
+      const { userId = 2, email = '', name = '', phone = '', accessRole = 'secondary' } = await parseBody(req);
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
+      if (!panel) return sendJson(res, 404, { error: 'Panel not found.' });
+
+      const callerRole = getUserRoleForPanel(panelId, userId);
+      if (callerRole !== 'primary' && Number(panel.user_id) !== Number(userId)) {
+        return sendJson(res, 403, { error: 'Only the Primary Owner of this panel can add Secondary or Guest users.' });
+      }
+
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        return sendJson(res, 400, { error: 'Please enter a valid user Email address.' });
+      }
+
+      const normRole = String(accessRole || 'secondary').toLowerCase() === 'guest' ? 'guest' : 'secondary';
+      const registeredUser = db.prepare('SELECT id, full_name, email, primary_phone FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      if (registeredUser && Number(registeredUser.id) === Number(panel.user_id)) {
+        return sendJson(res, 400, { error: 'You are already the Primary Owner of this panel.' });
+      }
+
+      const finalName = (registeredUser && registeredUser.full_name) || String(name || '').trim() || cleanEmail.split('@')[0];
+      const finalPhone = (registeredUser && registeredUser.primary_phone) || String(phone || '').trim() || '';
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO panel_members (panel_id, user_id, member_email, member_name, member_phone, access_role, added_by_user_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(panel_id, member_email) DO UPDATE SET
+          user_id = COALESCE(excluded.user_id, panel_members.user_id),
+          member_name = excluded.member_name,
+          member_phone = CASE WHEN excluded.member_phone != '' THEN excluded.member_phone ELSE panel_members.member_phone END,
+          access_role = excluded.access_role
+      `).run(
+        panelId,
+        registeredUser ? registeredUser.id : null,
+        cleanEmail,
+        finalName,
+        finalPhone,
+        normRole,
+        Number(userId),
+        nowIso
+      );
+
+      writeHistoryEvent({
+        panelId,
+        userId: Number(userId),
+        eventType: 'account',
+        title: `Panel Access Granted (${normRole.toUpperCase()})`,
+        locationText: `${panel.panel_name} (${panel.panel_uid}) • ${finalName} (${cleanEmail})`,
+        outcomeText: normRole === 'secondary' ? 'Secondary' : 'Guest',
+      });
+
+      if (wsBridge && registeredUser) {
+        wsBridge.pushToUserApps(registeredUser.id, {
+          event: 'PANEL_ACCESS_UPDATED',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          panel_name: panel.panel_name,
+          access_role: normRole,
+        });
+      }
+
+      broadcastUpdate('panel_member_added', { panelId, email: cleanEmail, accessRole: normRole });
+      return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));
+    }
+
+    if (pathname.match(/^\/api\/panels\/\d+\/members\/\d+$/) && (method === 'PUT' || method === 'DELETE')) {
+      const parts = pathname.split('/');
+      const panelId = Number(parts[3]);
+      const memberId = Number(parts[5]);
+      const { userId = 2, accessRole = 'secondary' } = await parseBody(req);
+
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
+      if (!panel) return sendJson(res, 404, { error: 'Panel not found.' });
+
+      const callerRole = getUserRoleForPanel(panelId, userId);
+      if (callerRole !== 'primary' && Number(panel.user_id) !== Number(userId)) {
+        return sendJson(res, 403, { error: 'Only the Primary Owner of this panel can change or remove user access.' });
+      }
+
+      const member = db.prepare('SELECT * FROM panel_members WHERE id = ? AND panel_id = ?').get(memberId, panelId);
+      if (!member) return sendJson(res, 404, { error: 'Panel member not found.' });
+      if (member.access_role === 'primary') {
+        return sendJson(res, 400, { error: 'The Primary Owner of this panel cannot be downgraded or removed.' });
+      }
+
+      if (method === 'PUT') {
+        const normRole = String(accessRole || 'secondary').toLowerCase() === 'guest' ? 'guest' : 'secondary';
+        db.prepare('UPDATE panel_members SET access_role = ? WHERE id = ?').run(normRole, memberId);
+        if (wsBridge && member.user_id) {
+          wsBridge.pushToUserApps(member.user_id, {
+            event: 'PANEL_ACCESS_UPDATED',
+            panel_id: panel.panel_uid,
+            panel_db_id: panel.id,
+            panel_name: panel.panel_name,
+            access_role: normRole,
+          });
+        }
+        broadcastUpdate('panel_member_role_updated', { panelId, memberId, accessRole: normRole });
+        return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));
+      }
+
+      if (method === 'DELETE') {
+        db.prepare('DELETE FROM panel_members WHERE id = ?').run(memberId);
+        if (wsBridge && member.user_id) {
+          wsBridge.pushToUserApps(member.user_id, {
+            event: 'PANEL_ACCESS_REMOVED',
+            panel_id: panel.panel_uid,
+            panel_db_id: panel.id,
+            panel_name: panel.panel_name,
+          });
+        }
+        broadcastUpdate('panel_member_removed', { panelId, memberId });
+        return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));
+      }
+    }
+
+    // Update Role or Remove Logged-in Family Device (FD-37 / US-34)
+    if (pathname.match(/^\/api\/devices\/\d+\/role$/) && method === 'PUT') {
+      const deviceId = Number(pathname.split('/')[3]);
+      const { userId = 2, accessRole = 'guest' } = await parseBody(req);
+      const normRole = String(accessRole).toLowerCase() === 'primary' ? 'primary' : 'guest';
+      db.prepare('UPDATE user_devices SET access_role = ? WHERE id = ?').run(normRole, deviceId);
+      broadcastUpdate('device_role_updated', { deviceId, accessRole: normRole });
+      return sendJson(res, 200, getHomeownerBootstrap(Number(userId)));
+    }
+
     if (pathname.startsWith('/api/devices/') && method === 'DELETE') {
       const deviceId = Number(pathname.split('/')[3]);
       const { userId = 2 } = await parseBody(req);
@@ -1740,6 +2487,44 @@ const server = http.createServer(async (req, res) => {
       const now = new Date().toISOString();
       db.prepare("UPDATE panels SET status = 'Working', offline_since = NULL, last_seen_at = ? WHERE id = ?").run(now, panel.id);
 
+      // Real Hardware Sensor Button Press during 60s Pairing Window (FD-20 -> FD-22)
+      if (packetType === 'SENSOR_PAIRED') {
+        if (wsBridge) {
+          const resPair = wsBridge.handleSensorPairedEvent(panel, {
+            sensor_address: sensorHex || getNextAvailableHexAddress(
+              db.prepare('SELECT hex_address FROM sensors WHERE panel_id = ?').all(panel.id).map((r) => r.hex_address)
+            ),
+            previous_address: '0x00',
+            battery_voltage: batteryVoltage,
+          });
+          if (!resPair.ok) return sendJson(res, 400, { error: resPair.error });
+          activePairingWindows.delete(panel.id);
+          return sendJson(res, 201, {
+            ok: true,
+            panelUid: panel.panel_uid,
+            ...resPair.eventPayload,
+            receivedAtPkt: formatPKT(now),
+          });
+        }
+      }
+
+      // Real Hardware RF Fire Alarm Trigger (EVENT: ALARM_TRIGGERED)
+      if (packetType === 'FIRE_ALARM' || packetType === 'ALARM_TRIGGERED') {
+        if (wsBridge) {
+          const resAlarm = wsBridge.handleAlarmTriggeredEvent(panel, {
+            sensor_address: sensorHex || '0x01',
+            siren_active: true,
+            timestamp: Math.floor(Date.now() / 1000),
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            panelUid: panel.panel_uid,
+            ...resAlarm.eventPayload,
+            receivedAtPkt: formatPKT(now),
+          });
+        }
+      }
+
       if (sensorHex) {
         const cleanHex = String(sensorHex).toUpperCase().padStart(2, '0');
         const volt = batteryVoltage !== undefined ? Number(batteryVoltage) : 3.1;
@@ -1772,12 +2557,19 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Attach Real-Time Bidirectional WebSocket Bridge (Panel <-> Server <-> Mobile App)
+wsBridge = attachWebSocketBridge(server, {
+  broadcastSseUpdate: broadcastUpdate,
+  getFullIncident,
+});
+
 server.listen(PORT, () => {
   console.log(`====================================================================`);
-  console.log(`🔥 Smart Fire Alarm SQL Backend running on http://localhost:${PORT}`);
+  console.log(`🔥 Alert Shepherd SQL + WebSocket Backend running on http://localhost:${PORT}`);
   console.log(`   • Admin Bootstrap : http://localhost:${PORT}/api/admin/bootstrap`);
   console.log(`   • Mobile Bootstrap: http://localhost:${PORT}/api/mobile/bootstrap`);
-  console.log(`   • SQL DB Inspector: http://localhost:${PORT}/api/db/inspect`);
+  console.log(`   • Live WebSocket  : ws://localhost:${PORT}/ws?role=panel|app`);
   console.log(`   • Live SSE Stream : http://localhost:${PORT}/api/stream`);
+  console.log(`   • Gmail SMTP (OTP): ${isGmailConfigured() ? `CONNECTED (${process.env.GMAIL_USER})` : 'NOT CONFIGURED (set GMAIL_USER & GMAIL_APP_PASSWORD in backend/.env)'}`);
   console.log(`====================================================================`);
 });

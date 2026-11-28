@@ -1,0 +1,33 @@
+name: Auto-Deploy Backend to Hetzner Cloud
+
+on:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  deploy-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout backend code
+        uses: actions/checkout@v4
+
+      - name: Package backend (preserving live SQLite data folder)
+        run: |
+          tar -czf /tmp/backend_update.tar.gz \
+            --exclude="node_modules" \
+            --exclude=".git" \
+            --exclude="data" \
+            .
+
+      - name: Deploy to Hetzner Server (api.alertshepherd.com)
+        if: ${{ env.SSH_PRIVATE_KEY != '' }}
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          SERVER_IP: 95.216.209.94
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 root@$SERVER_IP "cat > /tmp/backend_update.tar.gz && tar -xzf /tmp/backend_update.tar.gz -C /opt/firealarm/backend && cd /opt/firealarm/backend && npm install --omit=dev && pm2 restart firealarm-backend" < /tmp/backend_update.tar.gz
