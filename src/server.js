@@ -22,7 +22,12 @@ const {
   getNextAvailableHexAddress,
   formatPKT,
 } = require('./utils');
-const { sendOtpEmail, sendPanelActivityEmail, isGmailConfigured } = require('./mailer');
+const {
+  sendOtpEmail,
+  sendPanelActivityEmail,
+  sendPanelInviteEmail,
+  isGmailConfigured,
+} = require('./mailer');
 const { attachWebSocketBridge, formatHexPrefixed } = require('./wsBridge');
 
 function generate6DigitOtp() {
@@ -497,15 +502,15 @@ function getAdminBootstrap() {
 
   return {
     kpis: {
-      total_panels: 1248, // Global scale metric from W-06 + actual DB rows
-      online_panels: 1219 + allPanels.filter((p) => p.status === 'Working').length - 3,
-      offline_panels: 26 + offlinePanels.length,
+      total_panels: allPanels.length,
+      online_panels: allPanels.filter((p) => p.status === 'Working').length,
+      offline_panels: offlinePanels.length,
       in_alarm_panels: activeIncidents.length,
       active_incidents: activeIncidents.length,
-      incidents_today: 7 + allIncidents.length,
-      closed_today: 5 + closedIncidents.length,
+      incidents_today: allIncidents.length,
+      closed_today: closedIncidents.length,
       unread_notifications: notifications.filter((n) => !n.is_read).length,
-      offline_total_faults: 25 + offlinePanels.length + offlineSensors.length,
+      offline_total_faults: offlinePanels.length + offlineSensors.length,
     },
     activeIncidents,
     allIncidents,
@@ -682,17 +687,65 @@ const server = http.createServer(async (req, res) => {
       db.prepare('UPDATE users SET failed_login_attempts = 0 WHERE id = ?').run(user.id);
 
       if (!user.verified) {
+        const otpCode = generate6DigitOtp();
+        db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
+          cleanEmail,
+          otpCode,
+          'signup',
+          new Date(Date.now() + 10 * 60 * 1000).toISOString()
+        );
+        await sendOtpEmail({
+          to: cleanEmail,
+          code: otpCode,
+          purpose: 'signup',
+          fullName: user.full_name || '',
+        });
         return sendJson(res, 200, { requiresOtp: true, email: user.email, userId: user.id });
       }
 
       // Register device token on mobile (US-AUTH-04 / SYS-14)
+      // First mobile device on the account becomes 'primary'; additional mobile logins on the same account become 'guest' (Secondary Device)
+      let assignedDeviceRole = 'primary';
       if (platform !== 'web') {
-        const existingDev = db.prepare('SELECT id FROM user_devices WHERE user_id = ? AND device_name = ?').get(user.id, deviceName);
-        if (!existingDev) {
+        const existingPrimary = db
+          .prepare("SELECT id, device_name FROM user_devices WHERE user_id = ? AND access_role = 'primary' LIMIT 1")
+          .get(user.id);
+        const existingDev = db
+          .prepare('SELECT id, access_role FROM user_devices WHERE user_id = ? AND device_name = ?')
+          .get(user.id, deviceName);
+
+        if (existingDev) {
+          assignedDeviceRole = existingDev.access_role || 'primary';
+          db.prepare('UPDATE user_devices SET last_active_at = ? WHERE id = ?').run(new Date().toISOString(), existingDev.id);
+        } else {
+          assignedDeviceRole = existingPrimary ? 'guest' : 'primary';
           db.prepare(`
-            INSERT INTO user_devices (user_id, device_name, platform, push_token, is_current, biometric_enabled, last_active_at)
-            VALUES (?, ?, 'React Native', ?, 0, 1, ?)
-          `).run(user.id, deviceName, `ExponentPushToken[${Date.now()}]`, new Date().toISOString());
+            INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, last_active_at)
+            VALUES (?, ?, ?, ?, 'React Native', ?, ?, 1, ?)
+          `).run(
+            user.id,
+            deviceName,
+            user.primary_phone || '',
+            assignedDeviceRole,
+            `ExponentPushToken[${Date.now()}]`,
+            assignedDeviceRole === 'primary' ? 1 : 0,
+            new Date().toISOString()
+          );
+
+          if (existingPrimary && user.email) {
+            sendPanelActivityEmail({
+              to: user.email,
+              primaryName: user.full_name || 'Homeowner',
+              panelUid: 'Account Login',
+              panelName: 'Alert Shepherd Account',
+              actorName: deviceName,
+              actorEmail: user.email,
+              actorRole: 'Secondary Device',
+              actionTitle: 'New Mobile Device Logged Into Your Account',
+              targetDetails: `Device "${deviceName}" signed in with your account credentials and was assigned Secondary/Guest device access.`,
+              timestampPkt: formatPKT(new Date().toISOString()),
+            }).catch(() => {});
+          }
         }
       }
 
@@ -700,11 +753,11 @@ const server = http.createServer(async (req, res) => {
         actorName: `${user.full_name} (${user.role})`,
         actorRole: user.role === 'user' ? 'Homeowner' : 'Admin',
         actionType: platform === 'web' ? 'ADMIN_LOGIN' : 'USER_LOGIN',
-        details: `${user.full_name} logged in via ${platform.toUpperCase()}.`,
+        details: `${user.full_name} logged in via ${platform.toUpperCase()} (${deviceName} • Role: ${assignedDeviceRole}).`,
       });
 
       broadcastUpdate('auth_login', { userId: user.id });
-      return sendJson(res, 200, { ok: true, user });
+      return sendJson(res, 200, { ok: true, user, deviceRole: assignedDeviceRole });
     }
 
     if (pathname === '/api/auth/signup' && method === 'POST') {
@@ -713,12 +766,43 @@ const server = http.createServer(async (req, res) => {
       if (!fullName || !cleanEmail || !mobileNumber || !password) {
         return sendJson(res, 400, { error: 'All fields are required.' });
       }
-      const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(cleanEmail);
-      if (existing) {
+      const existing = db.prepare('SELECT id, verified FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      if (existing && existing.verified) {
         return sendJson(res, 409, { error: 'This email is already registered. Please log in instead.' });
       }
 
       const now = new Date().toISOString();
+      if (existing && !existing.verified) {
+        // Account was created earlier but not yet verified -> update details, resend fresh 6-digit OTP, and open OTP screen!
+        db.prepare(`
+          UPDATE users
+          SET full_name = ?, password_hash = ?, primary_phone = ?, secondary_phone = ?, updated_at = ?
+          WHERE id = ?
+        `).run(fullName.trim(), password, mobileNumber.trim(), String(secondaryPhone || '').trim(), now, existing.id);
+
+        const otpCode = generate6DigitOtp();
+        db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
+          cleanEmail,
+          otpCode,
+          'signup',
+          new Date(Date.now() + 10 * 60 * 1000).toISOString()
+        );
+
+        const mailResult = await sendOtpEmail({
+          to: cleanEmail,
+          code: otpCode,
+          purpose: 'signup',
+          fullName: fullName.trim(),
+        });
+
+        return sendJson(res, 200, {
+          ok: true,
+          userId: existing.id,
+          email: cleanEmail,
+          emailSent: mailResult.sent,
+          resentUnverified: true,
+        });
+      }
       const result = db.prepare(`
         INSERT INTO users (full_name, email, password_hash, role, primary_phone, secondary_phone, account_status, verified, created_at, updated_at)
         VALUES (?, ?, ?, 'user', ?, ?, 'Inactive', 0, ?, ?)
@@ -822,7 +906,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Verification code has expired. Tap Resend Code to get a new one.' });
       }
 
-      db.prepare('UPDATE users SET verified = 1 WHERE LOWER(email) = ?').run(cleanEmail);
+      db.prepare("UPDATE users SET verified = 1, account_status = 'Active', updated_at = ? WHERE LOWER(email) = ?").run(
+        new Date().toISOString(),
+        cleanEmail
+      );
       const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
       broadcastUpdate('user_verified', { userId: user ? user.id : null });
       return sendJson(res, 200, {
@@ -960,13 +1047,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Check Panel Connection Status during 60s Pairing Handshake (FD-12 / US-12..13)
-    // Strictly validates against official Alert Shepherd Panel IDs (ASPNL000000, ASPNL000001, etc.)
+    // Strictly requires the physical hardware panel to be actively connected (WebSocket or recent HTTPS heartbeat)
     if (pathname === '/api/panels/check-connection' && method === 'POST') {
       const { panelUid, userId = null } = await parseBody(req);
       const cleanUid = String(panelUid || '').trim().toUpperCase();
       if (!cleanUid || !/^(ASPNL\d{6,}|(?:AS|PNL)-[A-Z0-9-]+|0X[0-9A-F]{2,8})$/.test(cleanUid)) {
         return sendJson(res, 400, {
-          error: 'Invalid Alert Shepherd Panel ID (expected format: ASPNL000000). Please scan the 3rd-Step QR code on your panel.',
+          error: 'Invalid Alert Shepherd Panel ID (expected format: ASPNL000000). Please scan the QR code on your panel.',
         });
       }
       let existing = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
@@ -974,10 +1061,10 @@ const server = http.createServer(async (req, res) => {
         const nowIso = new Date().toISOString();
         const ins = db
           .prepare(`
-            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
-            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
+            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, created_at)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Offline', 'Alert Shephard', 'v2.5.0-RF', ?, ?, ?)
           `)
-          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
+          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso, nowIso);
         existing = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
       }
       if (!existing) {
@@ -988,17 +1075,42 @@ const server = http.createServer(async (req, res) => {
       }
       if (existing.user_id && userId && existing.user_id !== Number(userId) && existing.status !== 'Deleted') {
         return sendJson(res, 409, {
-          error: `Panel "${cleanUid}" is already linked to another homeowner account.`,
+          error: `Panel "${cleanUid}" is already linked to another homeowner account. Ask the Primary Owner to add your email under Users & Access.`,
           alreadyRegistered: true,
         });
       }
-      if (existing.status === 'Offline') {
-        return sendJson(res, 200, { ok: true, panelUid: cleanUid, online: false, status: 'Offline' });
+
+      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(existing.id) : false;
+      if (!hardwareOnline) {
+        if (existing.status !== 'Offline') {
+          const nowIso = new Date().toISOString();
+          db.prepare("UPDATE panels SET status = 'Offline', offline_since = COALESCE(offline_since, ?) WHERE id = ?").run(nowIso, existing.id);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          panelUid: cleanUid,
+          online: false,
+          hardwareConnected: false,
+          status: 'Offline',
+        });
       }
-      return sendJson(res, 200, { ok: true, panelUid: cleanUid, online: true, status: existing.status });
+
+      if (existing.status === 'Offline') {
+        db.prepare("UPDATE panels SET status = 'Working', offline_since = NULL, last_seen_at = ? WHERE id = ?").run(
+          new Date().toISOString(),
+          existing.id
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        panelUid: cleanUid,
+        online: true,
+        hardwareConnected: true,
+        status: 'Working',
+      });
     }
 
-    // Link or Replace Panel (FD-10..FD-14, US-10..14) — Strictly registered hardware panels only
+    // Link or Replace Panel (FD-10..FD-14, US-10..14) — Strictly requires real hardware connection
     if (pathname === '/api/panels/link' && method === 'POST') {
       const {
         userId = 2,
@@ -1017,20 +1129,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Invalid Panel ID format. Expected format: ASPNL000000' });
       }
 
-      let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
-      if (!panel && /^ASPNL\d{6,}$/.test(cleanUid)) {
-        const nowIso = new Date().toISOString();
-        const ins = db
-          .prepare(`
-            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
-            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
-          `)
-          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
-        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
-      }
+      const panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
       if (!panel) {
         return sendJson(res, 404, {
-          error: `Panel "${cleanUid}" is not registered in the Alert Shepherd hardware registry.`,
+          error: `Panel "${cleanUid}" has not connected to the server yet. Power on the hardware panel first.`,
           notFound: true,
         });
       }
@@ -1040,9 +1142,10 @@ const server = http.createServer(async (req, res) => {
           alreadyRegistered: true,
         });
       }
-      if (panel.status === 'Offline') {
+      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
+      if (!hardwareOnline || panel.status === 'Offline') {
         return sendJson(res, 400, {
-          error: `Panel ${cleanUid} is currently offline. Connect it to Wi-Fi before pairing.`,
+          error: `Panel ${cleanUid} is currently offline (hardware not connected to server). Connect the panel to Wi-Fi before pairing.`,
           offline: true,
         });
       }
@@ -1303,6 +1406,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       const nowIso = new Date().toISOString();
+      if (wsBridge) {
+        wsBridge.markPanelHttpSeen(panel.id);
+      }
       db.prepare("UPDATE panels SET status = CASE WHEN status = 'Offline' THEN 'Working' ELSE status END, offline_since = NULL, last_seen_at = ? WHERE id = ?").run(
         nowIso,
         panel.id
@@ -1322,17 +1428,19 @@ const server = http.createServer(async (req, res) => {
         activePairingWindows.delete(panel.id);
         return sendJson(res, 200, { ok: true, ...result.eventPayload });
       }
-      if (ev === 'PAIRING_MODE_ACTIVE' && wsBridge && panel.user_id) {
-        wsBridge.pushToUserApps(panel.user_id, {
+      if (ev === 'PAIRING_MODE_ACTIVE' && wsBridge) {
+        wsBridge.confirmPanelListening(panel.id, true);
+        wsBridge.pushToPanelMembers(panel.id, {
           event: 'PAIRING_MODE_ACTIVE',
           panel_id: panel.panel_uid,
           panel_db_id: panel.id,
           expires_in: Number(body.expires_in || 60),
         });
       }
-      if (ev === 'PAIRING_TIMEOUT' && wsBridge && panel.user_id) {
+      if (ev === 'PAIRING_TIMEOUT' && wsBridge) {
         activePairingWindows.delete(panel.id);
-        wsBridge.pushToUserApps(panel.user_id, {
+        wsBridge.confirmPanelListening(panel.id, false);
+        wsBridge.pushToPanelMembers(panel.id, {
           event: 'PAIRING_TIMEOUT',
           panel_id: panel.panel_uid,
           panel_db_id: panel.id,
@@ -1355,8 +1463,12 @@ const server = http.createServer(async (req, res) => {
       const { userId = null, timeout_sec = 60 } = await parseBody(req);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
-      if (panel.status === 'Offline') {
-        return sendJson(res, 400, { error: 'Panel is offline. Connect panel to Wi-Fi before pairing devices.' });
+      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
+      if (panel.status === 'Offline' || !hardwareOnline) {
+        return sendJson(res, 400, {
+          error: `Panel ${panel.panel_uid} is not connected to the server. Power on the hardware panel and connect it to Wi-Fi before pairing devices.`,
+          offline: true,
+        });
       }
       const expiresAt = Date.now() + Number(timeout_sec || 60) * 1000;
       activePairingWindows.set(panelId, expiresAt);
@@ -1825,6 +1937,16 @@ const server = http.createServer(async (req, res) => {
           access_role: normRole,
         });
       }
+
+      const ownerUser = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(userId));
+      sendPanelInviteEmail({
+        to: cleanEmail,
+        memberName: finalName,
+        ownerName: (ownerUser && ownerUser.full_name) || 'Primary Owner',
+        panelUid: panel.panel_uid,
+        panelName: panel.panel_name,
+        accessRole: normRole,
+      }).catch(() => {});
 
       broadcastUpdate('panel_member_added', { panelId, email: cleanEmail, accessRole: normRole });
       return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));

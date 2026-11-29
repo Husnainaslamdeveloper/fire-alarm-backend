@@ -39,7 +39,13 @@ function getTransporter() {
   const user = (process.env.GMAIL_USER || '').trim();
   const pass = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
   return nodemailer.createTransport({
-    service: 'gmail',
+    host: 'smtp.gmail.com',
+    port: 587,
+    secure: false, // STARTTLS on Port 587 (open on both local PC and Hetzner Cloud)
+    family: 4,     // Force IPv4 so IPv6 SMTP never times out on cloud servers
+    tls: {
+      rejectUnauthorized: false,
+    },
     auth: { user, pass },
   });
 }
@@ -166,8 +172,107 @@ async function sendPanelActivityEmail({
   }
 }
 
+async function sendPanelInviteEmail({
+  to,
+  memberName = 'User',
+  ownerName = 'Homeowner',
+  panelUid = 'ASPNL000001',
+  panelName = 'My Home',
+  accessRole = 'secondary',
+}) {
+  const fromName = process.env.EMAIL_FROM_NAME || 'Alert Shepherd';
+  const gmailUser = (process.env.GMAIL_USER || '').trim();
+  if (!isGmailConfigured() || !to || !to.includes('@')) {
+    return { sent: false, reason: 'Gmail not configured or invalid recipient' };
+  }
+  const roleBadge = String(accessRole || 'secondary').toUpperCase();
+  const subject = `Alert Shepherd — You have been added to ${panelName} (${panelUid}) as ${roleBadge}`;
+  const html = `
+    <div style="font-family: Inter, -apple-system, Segoe UI, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #F8FAFC; border-radius: 16px;">
+      <div style="background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 26px;">
+        <h2 style="margin: 0 0 10px; color: #0F172A; font-size: 20px; font-weight: 900;">🔥 Alert Shepherd Panel Access</h2>
+        <p style="margin: 0 0 14px; color: #334155; font-size: 14px; line-height: 1.5;">
+          Hi <strong>${memberName}</strong>,<br/>
+          <strong>${ownerName}</strong> has granted your account (<strong>${to}</strong>) <strong>${roleBadge}</strong> access to panel <strong>${panelName} (${panelUid})</strong>.
+        </p>
+        <p style="margin: 0; color: #64748B; font-size: 12.5px;">
+          Sign in to the Alert Shepherd mobile app with your email (<strong>${to}</strong>) to view live panel status and receive emergency alerts.
+        </p>
+      </div>
+    </div>
+  `;
+  try {
+    const transporter = getTransporter();
+    await transporter.sendMail({
+      from: `"${fromName}" <${gmailUser}>`,
+      to,
+      subject,
+      text: `Hi ${memberName},\n\n${ownerName} has granted your account (${to}) ${roleBadge} access to panel ${panelName} (${panelUid}).`,
+      html,
+    });
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, reason: err.message };
+  }
+}
+
+async function sendFireAlarmEmail({
+  to,
+  recipientName = 'Homeowner',
+  incidentCode = '#INC-2046',
+  panelUid = 'ASPNL000001',
+  panelName = 'My Home',
+  city = 'Lahore',
+  floorName = '1st Floor',
+  sensorName = 'Sensor',
+  sensorAddress = '0x01',
+  timestampPkt = '',
+}) {
+  const fromName = process.env.EMAIL_FROM_NAME || 'Alert Shepherd';
+  const gmailUser = (process.env.GMAIL_USER || '').trim();
+  if (!isGmailConfigured() || !to || !to.includes('@')) {
+    return { sent: false, reason: 'Gmail not configured or invalid recipient' };
+  }
+  const subject = `🚨 CRITICAL FIRE ALARM: ${panelName} (${panelUid}) — ${floorName} • ${sensorName}`;
+  const html = `
+    <div style="font-family: Inter, -apple-system, Segoe UI, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #FEF2F2; border-radius: 16px;">
+      <div style="background: #FFFFFF; border: 2px solid #DC2626; border-radius: 16px; padding: 26px;">
+        <h2 style="margin: 0 0 10px; color: #DC2626; font-size: 21px; font-weight: 900;">🚨 EMERGENCY FIRE ALARM TRIGGERED</h2>
+        <p style="margin: 0 0 14px; color: #334155; font-size: 14px; line-height: 1.5;">
+          Hi <strong>${recipientName}</strong>,<br/>
+          An active Fire Alarm has been triggered on your monitored panel:
+        </p>
+        <div style="background: #FEF2F2; border: 1.5px solid #FCA5A5; border-radius: 12px; padding: 14px; margin-bottom: 14px; font-size: 13.5px; color: #7F1D1D; line-height: 1.6;">
+          <strong>Incident ID:</strong> ${incidentCode}<br/>
+          <strong>Panel:</strong> ${panelName} (${panelUid}) • ${city}<br/>
+          <strong>Location:</strong> ${floorName} • ${sensorName} (${sensorAddress})<br/>
+          ${timestampPkt ? `<strong>Time (PKT):</strong> ${timestampPkt}` : ''}
+        </div>
+        <p style="margin: 0; color: #64748B; font-size: 12px;">
+          Open the Alert Shepherd app immediately to verify the alarm or silence the local panel siren.
+        </p>
+      </div>
+    </div>
+  `;
+  try {
+    const transporter = getTransporter();
+    await transporter.sendMail({
+      from: `"${fromName}" <${gmailUser}>`,
+      to,
+      subject,
+      text: `EMERGENCY FIRE ALARM TRIGGERED!\nIncident: ${incidentCode}\nPanel: ${panelName} (${panelUid}) - ${city}\nLocation: ${floorName} - ${sensorName} (${sensorAddress})\nTime: ${timestampPkt}`,
+      html,
+    });
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, reason: err.message };
+  }
+}
+
 module.exports = {
   isGmailConfigured,
   sendOtpEmail,
   sendPanelActivityEmail,
+  sendPanelInviteEmail,
+  sendFireAlarmEmail,
 };

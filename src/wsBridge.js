@@ -20,6 +20,7 @@ const {
   getPanelMemberUserIds,
 } = require('./db');
 const { voltageToPercentage, formatPKT } = require('./utils');
+const { sendFireAlarmEmail } = require('./mailer');
 
 // Normalize 8-bit hex address: "0x05" | "5" | "05" -> "05" (or null if outside 0x01..0xFE)
 function normalizeHexAddress(raw) {
@@ -65,8 +66,27 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
 
   // Active live connections
   const panelSockets = new Map(); // panelDbId -> WebSocket
+  const panelHttpHeartbeats = new Map(); // panelDbId -> lastSeenTimestampMs (for HTTPS POST firmware)
+  const panelListeningConfirmed = new Map(); // panelDbId -> boolean (true when hardware confirmed PAIRING_MODE_ACTIVE)
   const appSockets = new Map(); // userId -> Set<WebSocket>
   const pairingTimers = new Map(); // panelDbId -> NodeJS.Timeout
+
+  function isHardwarePanelOnline(panelDbId) {
+    const id = Number(panelDbId);
+    const ws = panelSockets.get(id);
+    if (ws && ws.readyState === 1) return true;
+    const lastHttp = panelHttpHeartbeats.get(id);
+    if (lastHttp && Date.now() - lastHttp < 90000) return true;
+    return false;
+  }
+
+  function markPanelHttpSeen(panelDbId) {
+    panelHttpHeartbeats.set(Number(panelDbId), Date.now());
+  }
+
+  function confirmPanelListening(panelDbId, isListening = true) {
+    panelListeningConfirmed.set(Number(panelDbId), Boolean(isListening));
+  }
 
   function sendJsonSafe(ws, payload) {
     if (ws && ws.readyState === 1) {
@@ -118,6 +138,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       clearTimeout(existing);
       pairingTimers.delete(panelDbId);
     }
+    panelListeningConfirmed.delete(Number(panelDbId));
   }
 
   function startPairingSession(panel, timeoutSec = 60, requestedByUserId = null) {
@@ -131,10 +152,15 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     };
 
     const delivered = sendCommandToPanel(panel.id, cmd).delivered;
+    const hardwareOnline = delivered || isHardwarePanelOnline(panel.id);
+    if (delivered) {
+      panelListeningConfirmed.set(Number(panel.id), true);
+    }
 
     // 60s safety timeout on server side (Section 4.1 Safety Timeout)
     const timer = setTimeout(() => {
       pairingTimers.delete(panel.id);
+      panelListeningConfirmed.delete(Number(panel.id));
       const timeoutEvent = {
         event: 'PAIRING_TIMEOUT',
         panel_id: panel.panel_uid,
@@ -157,7 +183,8 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       ok: true,
       panelId: panel.id,
       panelUid: panel.panel_uid,
-      panelConnected: delivered,
+      panelConnected: hardwareOnline,
+      panelListening: Boolean(panelListeningConfirmed.get(Number(panel.id))),
       expires_in: sec,
     };
   }
@@ -329,6 +356,33 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
         panelUid: panel.panel_uid,
         details: `RF Fire Alarm received from ${panel.panel_uid} (${floorName} • ${sensorName} • Addr ${formatHexPrefixed(hex)}).`,
       });
+
+      // Dispatch emergency Fire Alarm email to Primary Owner and all linked Secondary/Guest panel members
+      const ownerRow = db.prepare('SELECT email, full_name FROM users WHERE id = ?').get(panel.user_id);
+      const memberRows = db.prepare('SELECT member_email, member_name FROM panel_members WHERE panel_id = ?').all(panel.id);
+      const recipients = new Map();
+      if (ownerRow && ownerRow.email) {
+        recipients.set(ownerRow.email.toLowerCase(), ownerRow.full_name || 'Homeowner');
+      }
+      for (const mr of memberRows) {
+        if (mr.member_email && !recipients.has(mr.member_email.toLowerCase())) {
+          recipients.set(mr.member_email.toLowerCase(), mr.member_name || 'Family Member');
+        }
+      }
+      for (const [emailAddr, recName] of recipients.entries()) {
+        sendFireAlarmEmail({
+          to: emailAddr,
+          recipientName: recName,
+          incidentCode: incCode,
+          panelUid: panel.panel_uid,
+          panelName: panel.panel_name,
+          city: panel.city || 'Lahore',
+          floorName,
+          sensorName,
+          sensorAddress: formatHexPrefixed(hex),
+          timestampPkt: formatPKT(now),
+        }).catch(() => {});
+      }
     } else if (incident) {
       db.prepare('UPDATE incidents SET siren_silenced = 0 WHERE id = ?').run(incident.id);
     }
@@ -411,6 +465,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
         db.prepare('UPDATE panels SET last_seen_at = ? WHERE id = ?').run(new Date().toISOString(), panel.id);
 
         if (ev === 'PAIRING_MODE_ACTIVE') {
+          panelListeningConfirmed.set(Number(panel.id), true);
           pushToPanelMembers(panel.id, {
             event: 'PAIRING_MODE_ACTIVE',
             panel_id: panel.panel_uid,
@@ -519,10 +574,10 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     pushToPanelMembers,
     handleSensorPairedEvent,
     handleAlarmTriggeredEvent,
-    isPanelConnected: (panelDbId) => {
-      const ws = panelSockets.get(Number(panelDbId));
-      return Boolean(ws && ws.readyState === 1);
-    },
+    isPanelConnected: isHardwarePanelOnline,
+    markPanelHttpSeen,
+    confirmPanelListening,
+    isPanelListening: (panelDbId) => Boolean(panelListeningConfirmed.get(Number(panelDbId))),
   };
 }
 

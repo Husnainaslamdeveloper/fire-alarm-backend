@@ -36,6 +36,7 @@ function initDatabase(forceReset = false) {
       DROP TABLE IF EXISTS incidents;
       DROP TABLE IF EXISTS sensors;
       DROP TABLE IF EXISTS floors;
+      DROP TABLE IF EXISTS panel_members;
       DROP TABLE IF EXISTS panels;
       DROP TABLE IF EXISTS user_devices;
       DROP TABLE IF EXISTS otp_codes;
@@ -72,27 +73,7 @@ function initDatabase(forceReset = false) {
     console.log('[SQL] Initialized schema.sql and populated seed.sql into firealarm.sqlite');
   }
 
-  // Ensure official 3rd-Step QR Factory Panels (ASPNL000000..ASPNL000005) exist in hardware registry
-  const factoryPanelUids = [
-    'ASPNL000000',
-    'ASPNL000001',
-    'ASPNL000002',
-    'ASPNL000003',
-    'ASPNL000004',
-    'ASPNL000005',
-  ];
-  const checkPanelStmt = db.prepare('SELECT id FROM panels WHERE UPPER(panel_uid) = ?');
-  const insertFactoryStmt = db.prepare(`
-    INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, created_at)
-    VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v2.5.0-RF', ?, ?)
-  `);
   const nowIso = new Date().toISOString();
-  for (let i = 0; i < factoryPanelUids.length; i++) {
-    const uid = factoryPanelUids[i];
-    if (!checkPanelStmt.get(uid)) {
-      insertFactoryStmt.run(uid, `Alert Shepherd Panel #${i}`, nowIso, nowIso);
-    }
-  }
 
   // Ensure panel_members table exists & backfill Primary Owners for all linked panels
   db.exec(`
