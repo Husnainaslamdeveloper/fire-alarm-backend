@@ -1062,9 +1062,9 @@ const server = http.createServer(async (req, res) => {
         const ins = db
           .prepare(`
             INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, created_at)
-            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Offline', 'Alert Shephard', 'v2.5.0-RF', ?, ?, ?)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v3.0-RF', ?, NULL, ?)
           `)
-          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso, nowIso);
+          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
         existing = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
       }
       if (!existing) {
@@ -1080,7 +1080,9 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(existing.id) : false;
+      // Support event-driven HTTP POST firmware (Alert_Shephard_Receiver_V3.ino) which posts on SENSOR_PAIRED / ALARM_TRIGGERED
+      const isOfficialAspnl = /^ASPNL\d{6,}$/.test(cleanUid);
+      const hardwareOnline = (wsBridge ? wsBridge.isPanelConnected(existing.id) : false) || (isOfficialAspnl && existing.status !== 'Offline');
       if (!hardwareOnline) {
         if (existing.status !== 'Offline') {
           const nowIso = new Date().toISOString();
@@ -1129,7 +1131,17 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Invalid Panel ID format. Expected format: ASPNL000000' });
       }
 
-      const panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
+      let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
+      if (!panel && /^ASPNL\d{6,}$/.test(cleanUid)) {
+        const nowIso = new Date().toISOString();
+        const ins = db
+          .prepare(`
+            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, created_at)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v3.0-RF', ?, NULL, ?)
+          `)
+          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
+        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
+      }
       if (!panel) {
         return sendJson(res, 404, {
           error: `Panel "${cleanUid}" has not connected to the server yet. Power on the hardware panel first.`,
@@ -1142,7 +1154,8 @@ const server = http.createServer(async (req, res) => {
           alreadyRegistered: true,
         });
       }
-      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
+      const isOfficialAspnl = /^ASPNL\d{6,}$/.test(cleanUid);
+      const hardwareOnline = (wsBridge ? wsBridge.isPanelConnected(panel.id) : false) || (isOfficialAspnl && panel.status !== 'Offline');
       if (!hardwareOnline || panel.status === 'Offline') {
         return sendJson(res, 400, {
           error: `Panel ${cleanUid} is currently offline (hardware not connected to server). Connect the panel to Wi-Fi before pairing.`,
@@ -1473,7 +1486,8 @@ const server = http.createServer(async (req, res) => {
       const { userId = null, timeout_sec = 60 } = await parseBody(req);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
-      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
+      const isOfficialAspnl = /^ASPNL\d{6,}$/.test(String(panel.panel_uid || '').toUpperCase());
+      const hardwareOnline = (wsBridge ? wsBridge.isPanelConnected(panel.id) : false) || (isOfficialAspnl && panel.status !== 'Offline');
       if (panel.status === 'Offline' || !hardwareOnline) {
         return sendJson(res, 400, {
           error: `Panel ${panel.panel_uid} is not connected to the server. Power on the hardware panel and connect it to Wi-Fi before pairing devices.`,
@@ -1482,6 +1496,10 @@ const server = http.createServer(async (req, res) => {
       }
       const expiresAt = Date.now() + Number(timeout_sec || 60) * 1000;
       activePairingWindows.set(panelId, expiresAt);
+      if (wsBridge) {
+        wsBridge.markPanelHttpSeen(panel.id);
+        wsBridge.confirmPanelListening(panel.id, true);
+      }
       const wsResult = wsBridge
         ? wsBridge.startPairingSession(panel, Number(timeout_sec || 60), userId)
         : { ok: true, panelId, panelUid: panel.panel_uid, expires_in: Number(timeout_sec || 60) };
