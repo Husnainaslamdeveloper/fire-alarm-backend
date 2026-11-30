@@ -46,6 +46,8 @@ const PORT = process.env.PORT || 4000;
 const sseClients = new Set();
 // Active 60-second hardware sensor pairing windows: panelId -> expiresAt timestamp
 const activePairingWindows = new Map();
+// Pending HTTP command queue for event-driven / heartbeat ESP32 panels: panelId -> 'ENTER_PAIRING_MODE' | 'SILENCE_SIREN' | 'RUN_SELF_TEST'
+const pendingPanelCommands = new Map();
 
 function broadcastUpdate(eventType = 'state_changed', payload = {}) {
   const msg = `data: ${JSON.stringify({ type: eventType, timestamp: new Date().toISOString(), payload })}\n\n`;
@@ -351,7 +353,14 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     last_active_pkt: formatPKT(d.last_active_at),
   }));
 
-  const unlinkedPanels = db.prepare('SELECT panel_uid, panel_name, status, wifi_ssid FROM panels WHERE user_id IS NULL').all();
+  const unlinkedPanels = db
+    .prepare('SELECT id, panel_uid, panel_name, main_address, status, wifi_ssid, last_seen_at FROM panels WHERE user_id IS NULL')
+    .all()
+    .map((up) => ({
+      ...up,
+      online: wsBridge ? wsBridge.isPanelConnected(up.id) : false,
+      last_seen_pkt: formatPKT(up.last_seen_at),
+    }));
 
   return {
     user: {
@@ -1062,9 +1071,9 @@ const server = http.createServer(async (req, res) => {
         const ins = db
           .prepare(`
             INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, created_at)
-            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v3.0-RF', ?, NULL, ?)
+            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Offline', 'Alert Shephard', 'v3.0-RF', ?, ?, ?)
           `)
-          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
+          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso, nowIso);
         existing = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
       }
       if (!existing) {
@@ -1080,9 +1089,8 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Support event-driven HTTP POST firmware (Alert_Shephard_Receiver_V3.ino) which posts on SENSOR_PAIRED / ALARM_TRIGGERED
-      const isOfficialAspnl = /^ASPNL\d{6,}$/.test(cleanUid);
-      const hardwareOnline = (wsBridge ? wsBridge.isPanelConnected(existing.id) : false) || (isOfficialAspnl && existing.status !== 'Offline');
+      // Strictly require physical hardware panel to be actively connected (WebSocket or recent HTTPS heartbeat/event)
+      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(existing.id) : false;
       if (!hardwareOnline) {
         if (existing.status !== 'Offline') {
           const nowIso = new Date().toISOString();
@@ -1131,17 +1139,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Invalid Panel ID format. Expected format: ASPNL000000' });
       }
 
-      let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
-      if (!panel && /^ASPNL\d{6,}$/.test(cleanUid)) {
-        const nowIso = new Date().toISOString();
-        const ins = db
-          .prepare(`
-            INSERT INTO panels (panel_uid, user_id, panel_name, street_address, city, latitude, longitude, link_address_32bit, status, wifi_ssid, firmware_version, last_seen_at, offline_since, created_at)
-            VALUES (?, NULL, ?, 'Factory Provisioned', 'Lahore', 31.4697, 74.4111, NULL, 'Working', 'Alert Shephard', 'v3.0-RF', ?, NULL, ?)
-          `)
-          .run(cleanUid, `Alert Shepherd (${cleanUid})`, nowIso, nowIso);
-        panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(ins.lastInsertRowid);
-      }
+      const panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
       if (!panel) {
         return sendJson(res, 404, {
           error: `Panel "${cleanUid}" has not connected to the server yet. Power on the hardware panel first.`,
@@ -1154,8 +1152,7 @@ const server = http.createServer(async (req, res) => {
           alreadyRegistered: true,
         });
       }
-      const isOfficialAspnl = /^ASPNL\d{6,}$/.test(cleanUid);
-      const hardwareOnline = (wsBridge ? wsBridge.isPanelConnected(panel.id) : false) || (isOfficialAspnl && panel.status !== 'Offline');
+      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
       if (!hardwareOnline || panel.status === 'Offline') {
         return sendJson(res, 400, {
           error: `Panel ${cleanUid} is currently offline (hardware not connected to server). Connect the panel to Wi-Fi before pairing.`,
@@ -1399,6 +1396,7 @@ const server = http.createServer(async (req, res) => {
     // to https://<domain>/api/firmware/event with { "panel_id": "ASPNL000000", "event": "SENSOR_PAIRED", "sensor_address": "0x01" }
     if (pathname === '/api/firmware/event' && method === 'POST') {
       const body = await parseBody(req);
+      console.log(`[FIRMWARE-HTTP-IN] ${new Date().toISOString()} | POST /api/firmware/event | JSON: ${JSON.stringify(body)}`);
       const cleanUid = String(body.panel_id || body.panelUid || '').trim().toUpperCase();
       if (!cleanUid) {
         return sendJson(res, 400, { error: 'panel_id is required (e.g. ASPNL000000)' });
@@ -1438,30 +1436,151 @@ const server = http.createServer(async (req, res) => {
       }
 
       const ev = String(body.event || 'HEARTBEAT').toUpperCase();
+      const wasOffline = panel.status === 'Offline';
       const pairingActive = activePairingWindows.has(panel.id) && activePairingWindows.get(panel.id) > Date.now();
+      let nextCmd = pendingPanelCommands.get(panel.id) || (pairingActive ? 'ENTER_PAIRING_MODE' : 'NORMAL_MODE');
+
+      // Broadcast real-time discovery notification when an UNLINKED hardware panel is powered ON or in pairing mode
+      if (!panel.user_id && wsBridge) {
+        wsBridge.pushToAllAppSockets({
+          event: 'UNLINKED_PANEL_DETECTED',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          panel_name: panel.panel_name,
+          main_address: panel.main_address || mainAddr || '0x01',
+          source_event: ev,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+      } else if (wasOffline && panel.user_id && wsBridge) {
+        wsBridge.pushToPanelMembers(panel.id, {
+          event: 'PANEL_ONLINE',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          panel_name: panel.panel_name,
+        });
+        broadcastUpdate('panel_online', { panelId: panel.id, panelUid: panel.panel_uid });
+      }
 
       if (ev === 'SENSOR_PAIRED' && wsBridge) {
         const result = wsBridge.handleSensorPairedEvent(panel, body);
         if (!result.ok) return sendJson(res, 400, result);
         activePairingWindows.delete(panel.id);
+        pendingPanelCommands.delete(panel.id);
         return sendJson(res, 200, { ok: true, ...result.eventPayload, pending_cmd: 'EXIT_PAIRING_MODE' });
       }
       if (ev === 'ALARM_TRIGGERED' && wsBridge) {
         const result = wsBridge.handleAlarmTriggeredEvent(panel, body);
         activePairingWindows.delete(panel.id);
-        return sendJson(res, 200, { ok: true, ...result.eventPayload });
+        return sendJson(res, 200, { ok: true, ...result.eventPayload, pending_cmd: nextCmd });
+      }
+      if (ev === 'SELF_TEST_RESULT' && wsBridge) {
+        pendingPanelCommands.delete(panel.id);
+        const rawHex = String(body.sensor_address || '0x01').trim().replace(/^0x/i, '').toUpperCase().padStart(2, '0');
+        const hasV = body.battery_voltage !== undefined && body.battery_voltage !== null && !Number.isNaN(Number(body.battery_voltage));
+        const volt = hasV ? Number(body.battery_voltage) : 9.0;
+        const pct = voltageToPercentage(volt);
+        let sensorRow = db.prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?').get(panel.id, rawHex);
+        if (sensorRow) {
+          db.prepare(
+            "UPDATE sensors SET status = 'Online', battery_voltage = ?, battery_percent = ?, last_test_result = 'Passed', last_updated_at = ? WHERE id = ?"
+          ).run(volt, pct, nowIso, sensorRow.id);
+          sensorRow = db.prepare('SELECT * FROM sensors WHERE id = ?').get(sensorRow.id);
+        }
+        const enriched = sensorRow ? enrichSensor(sensorRow, panel.panel_uid) : null;
+        const testPayload = {
+          event: 'SELF_TEST_RESULT',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          panel_name: panel.panel_name,
+          sensor_id: sensorRow ? sensorRow.id : null,
+          sensor_uid: enriched ? enriched.sensor_uid : `${panel.panel_uid}-S${rawHex}`,
+          sensor_address: `0x${rawHex}`,
+          sensor_name: enriched ? enriched.display_name : `Sensor 0x${rawHex}`,
+          battery_voltage: volt,
+          battery_percent: pct,
+          result: 'Passed',
+          timestamp: Math.floor(Date.now() / 1000),
+        };
+        writeHistoryEvent({
+          panelId: panel.id,
+          userId: panel.user_id,
+          eventType: 'self_test',
+          title: `Hardware Self-Test Passed (${testPayload.sensor_name})`,
+          locationText: `${panel.panel_name} • ${panel.panel_uid} • Addr 0x${rawHex}`,
+          outcomeText: `Passed • Battery ${pct}%`,
+          durationText: formatPKT(nowIso),
+        });
+        writeAuditLog({
+          actorName: `Panel ${panel.panel_uid} (RF Test)`,
+          actorRole: 'System',
+          actionType: 'HARDWARE_SELF_TEST_PASSED',
+          panelUid: panel.panel_uid,
+          details: `Hardware self-test passed on ${panel.panel_uid} sensor 0x${rawHex} (${volt}V / ${pct}%).`,
+        });
+        if (panel.user_id) {
+          wsBridge.pushToPanelMembers(panel.id, testPayload);
+        } else {
+          wsBridge.pushToAllAppSockets(testPayload);
+        }
+        broadcastUpdate('self_test_completed', testPayload);
+        return sendJson(res, 200, { ok: true, ...testPayload, pending_cmd: 'NORMAL_MODE' });
+      }
+      if (ev === 'SIREN_SILENCED' && wsBridge) {
+        pendingPanelCommands.delete(panel.id);
+        const openInc = db
+          .prepare("SELECT * FROM incidents WHERE panel_id = ? AND status != 'Closed' ORDER BY id DESC LIMIT 1")
+          .get(panel.id);
+        if (openInc) {
+          db.prepare('UPDATE incidents SET siren_silenced = 1, siren_silenced_at = ? WHERE id = ?').run(nowIso, openInc.id);
+          db.prepare(`
+            INSERT INTO incident_timeline (incident_id, actor, event_type, description, tone, created_at)
+            VALUES (?, 'Physical Panel Button', 'siren_silenced', 'Siren silenced / reset pressed on physical Fire Alarm Panel.', 'warning', ?)
+          `).run(openInc.id, nowIso);
+          writeHistoryEvent({
+            panelId: panel.id,
+            userId: panel.user_id,
+            eventType: 'siren_silenced',
+            title: `Siren Silenced on Physical Panel (${openInc.incident_code})`,
+            locationText: `${panel.panel_name} • ${panel.panel_uid}`,
+            outcomeText: 'Siren Muted',
+          });
+        }
+        db.prepare("UPDATE panels SET status = 'Working', last_seen_at = ? WHERE id = ?").run(nowIso, panel.id);
+        db.prepare("UPDATE sensors SET status = 'Online', last_updated_at = ? WHERE panel_id = ? AND status = 'In Alarm'").run(nowIso, panel.id);
+        const silencePayload = {
+          event: 'SIREN_SILENCED',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          incident_id: openInc ? openInc.id : null,
+          siren_active: false,
+          timestamp: Math.floor(Date.now() / 1000),
+        };
+        wsBridge.pushToPanelMembers(panel.id, silencePayload);
+        broadcastUpdate('siren_silenced', silencePayload);
+        return sendJson(res, 200, { ok: true, ...silencePayload, pending_cmd: 'NORMAL_MODE' });
       }
       if (ev === 'PAIRING_MODE_ACTIVE' && wsBridge) {
         wsBridge.confirmPanelListening(panel.id, true);
-        wsBridge.pushToPanelMembers(panel.id, {
+        if (pendingPanelCommands.get(panel.id) === 'ENTER_PAIRING_MODE') {
+          pendingPanelCommands.delete(panel.id);
+        }
+        const pairActivePayload = {
           event: 'PAIRING_MODE_ACTIVE',
           panel_id: panel.panel_uid,
           panel_db_id: panel.id,
+          panel_name: panel.panel_name,
+          is_unlinked_panel: !panel.user_id,
           expires_in: Number(body.expires_in || 60),
-        });
+        };
+        if (panel.user_id) {
+          wsBridge.pushToPanelMembers(panel.id, pairActivePayload);
+        } else {
+          wsBridge.pushToAllAppSockets(pairActivePayload);
+        }
       }
       if (ev === 'PAIRING_TIMEOUT' && wsBridge) {
         activePairingWindows.delete(panel.id);
+        pendingPanelCommands.delete(panel.id);
         wsBridge.confirmPanelListening(panel.id, false);
         wsBridge.pushToPanelMembers(panel.id, {
           event: 'PAIRING_TIMEOUT',
@@ -1470,12 +1589,18 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      // Consume one-shot commands (SILENCE_SIREN, RUN_SELF_TEST) after delivering in HEARTBEAT response
+      if (nextCmd === 'SILENCE_SIREN' || nextCmd === 'RUN_SELF_TEST') {
+        pendingPanelCommands.delete(panel.id);
+      }
+
+      broadcastUpdate('panel_heartbeat', { panelId: panel.id, panelUid: panel.panel_uid, status: 'Working' });
       return sendJson(res, 200, {
         ok: true,
         panel_id: panel.panel_uid,
-        status: panel.status,
+        status: 'Working',
         pairing_mode_requested: pairingActive,
-        pending_cmd: pairingActive ? 'ENTER_PAIRING_MODE' : 'NORMAL_MODE',
+        pending_cmd: nextCmd,
         server_time: Math.floor(Date.now() / 1000),
       });
     }
@@ -1484,10 +1609,10 @@ const server = http.createServer(async (req, res) => {
     if (pathname.match(/^\/api\/panels\/\d+\/pairing-mode$/) && method === 'POST') {
       const panelId = Number(pathname.split('/')[3]);
       const { userId = null, timeout_sec = 60 } = await parseBody(req);
+      console.log(`[PAIRING-MODE-START] PanelDB#${panelId} | userId=${userId} | timeout=${timeout_sec}s`);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
-      const isOfficialAspnl = /^ASPNL\d{6,}$/.test(String(panel.panel_uid || '').toUpperCase());
-      const hardwareOnline = (wsBridge ? wsBridge.isPanelConnected(panel.id) : false) || (isOfficialAspnl && panel.status !== 'Offline');
+      const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
       if (panel.status === 'Offline' || !hardwareOnline) {
         return sendJson(res, 400, {
           error: `Panel ${panel.panel_uid} is not connected to the server. Power on the hardware panel and connect it to Wi-Fi before pairing devices.`,
@@ -1496,10 +1621,7 @@ const server = http.createServer(async (req, res) => {
       }
       const expiresAt = Date.now() + Number(timeout_sec || 60) * 1000;
       activePairingWindows.set(panelId, expiresAt);
-      if (wsBridge) {
-        wsBridge.markPanelHttpSeen(panel.id);
-        wsBridge.confirmPanelListening(panel.id, true);
-      }
+      pendingPanelCommands.set(panelId, 'ENTER_PAIRING_MODE');
       const wsResult = wsBridge
         ? wsBridge.startPairingSession(panel, Number(timeout_sec || 60), userId)
         : { ok: true, panelId, panelUid: panel.panel_uid, expires_in: Number(timeout_sec || 60) };
@@ -1512,6 +1634,7 @@ const server = http.createServer(async (req, res) => {
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
       activePairingWindows.delete(panelId);
+      pendingPanelCommands.delete(panelId);
       if (wsBridge) wsBridge.exitPairingSession(panel);
       return sendJson(res, 200, { ok: true, panelId, panelUid: panel.panel_uid });
     }
@@ -1523,8 +1646,16 @@ const server = http.createServer(async (req, res) => {
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
 
-      if (panel.status === 'Offline') {
+      if (panel.status === 'Offline' || (wsBridge && !wsBridge.isPanelConnected(panel.id))) {
         return sendJson(res, 400, { error: 'Cannot run self-test while panel is offline. Check panel power and Wi-Fi.' });
+      }
+      pendingPanelCommands.set(panel.id, 'RUN_SELF_TEST');
+      if (wsBridge) {
+        wsBridge.sendCommandToPanel(panel.id, {
+          cmd: 'RUN_SELF_TEST',
+          panel_id: panel.panel_uid,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
       }
 
       const sensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(panelId);
@@ -1869,6 +2000,7 @@ const server = http.createServer(async (req, res) => {
       });
 
       // Forward CMD: SILENCE_SIREN to physical panel & notify all logged-in family phones over WebSocket
+      pendingPanelCommands.set(inc.panel_id, 'SILENCE_SIREN');
       if (wsBridge) {
         wsBridge.sendCommandToPanel(inc.panel_id, {
           cmd: 'SILENCE_SIREN',
@@ -2712,6 +2844,45 @@ wsBridge = attachWebSocketBridge(server, {
   broadcastSseUpdate: broadcastUpdate,
   getFullIncident,
 });
+
+// Real-Time Hardware Offline Watchdog (SYS-06):
+// Checks every 10s if any 'Working' panel has stopped sending heartbeats/WebSocket frames for > 45s.
+// Automatically marks the panel 'Offline', notifies Mobile App via WebSocket, and updates Admin Console via SSE.
+setInterval(() => {
+  try {
+    if (!wsBridge) return;
+    const workingPanels = db.prepare("SELECT * FROM panels WHERE status = 'Working'").all();
+    for (const p of workingPanels) {
+      if (!wsBridge.isPanelConnected(p.id)) {
+        const offNow = new Date().toISOString();
+        db.prepare("UPDATE panels SET status = 'Offline', offline_since = COALESCE(offline_since, ?) WHERE id = ?").run(
+          offNow,
+          p.id
+        );
+        console.log(`[WATCHDOG-OFFLINE] Panel ${p.panel_uid} (DB#${p.id}) went Offline (no heartbeat/WS).`);
+        if (p.user_id) {
+          writeHistoryEvent({
+            panelId: p.id,
+            userId: p.user_id,
+            eventType: 'panel_offline',
+            title: `Panel Offline (${p.panel_uid})`,
+            locationText: p.panel_name,
+            outcomeText: 'Offline',
+          });
+          wsBridge.pushToPanelMembers(p.id, {
+            event: 'PANEL_OFFLINE',
+            panel_id: p.panel_uid,
+            panel_db_id: p.id,
+            panel_name: p.panel_name,
+          });
+        }
+        broadcastUpdate('panel_offline', { panelId: p.id, panelUid: p.panel_uid });
+      }
+    }
+  } catch (err) {
+    console.error('[WATCHDOG-ERROR]', err.message);
+  }
+}, 10000);
 
 server.listen(PORT, () => {
   console.log(`====================================================================`);

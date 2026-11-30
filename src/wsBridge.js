@@ -76,7 +76,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     const ws = panelSockets.get(id);
     if (ws && ws.readyState === 1) return true;
     const lastHttp = panelHttpHeartbeats.get(id);
-    if (lastHttp && Date.now() - lastHttp < 90000) return true;
+    if (lastHttp && Date.now() - lastHttp < 60000) return true;
     return false;
   }
 
@@ -111,6 +111,19 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     return count;
   }
 
+  function pushToAllAppSockets(payload) {
+    let total = 0;
+    for (const [, set] of appSockets.entries()) {
+      for (const ws of set) {
+        if (sendJsonSafe(ws, payload)) total++;
+      }
+    }
+    console.log(
+      `[WS-BROADCAST-ALL] event="${payload?.event || payload?.cmd}" delivered to ${total} app socket(s) | payload: ${JSON.stringify(payload)}`
+    );
+    return total;
+  }
+
   function pushToPanelMembers(panelId, payload, extraUserId = null) {
     const memberIds = new Set(getPanelMemberUserIds(panelId));
     if (extraUserId) memberIds.add(Number(extraUserId));
@@ -118,6 +131,9 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     for (const uid of memberIds) {
       total += pushToUserApps(uid, payload);
     }
+    console.log(
+      `[WS-BROADCAST] PanelDB#${panelId} -> event="${payload?.event || payload?.cmd}" delivered to ${total} app socket(s) | payload: ${JSON.stringify(payload)}`
+    );
     return total;
   }
 
@@ -274,17 +290,25 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       event: 'SENSOR_PAIRED',
       panel_id: panel.panel_uid,
       panel_db_id: panel.id,
+      panel_name: panel.panel_name,
+      main_address: msg.main_address || panel.main_address || null,
       sensor_id: sensorRow.id,
       sensor_uid: enriched.sensor_uid,
       sensor_address: formatHexPrefixed(newHex),
       hex_address: newHex,
       previous_address: formatHexPrefixed(prevHex || '00'),
       floor_name: floor ? floor.floor_name : '1st Floor',
+      battery_voltage: volt,
       battery_percent: enriched.battery_percent,
+      is_unlinked_panel: !panel.user_id,
       timestamp: Math.floor(Date.now() / 1000),
     };
 
-    pushToPanelMembers(panel.id, eventPayload);
+    if (panel.user_id) {
+      pushToPanelMembers(panel.id, eventPayload);
+    } else {
+      pushToAllAppSockets(eventPayload);
+    }
     broadcastSseUpdate('sensor_paired', eventPayload);
     return { ok: true, eventPayload };
   }
@@ -528,6 +552,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       broadcastSseUpdate('panel_online', { panelId: panel.id, panelUid: panel.panel_uid });
 
       ws.on('message', (raw) => {
+        console.log(`[WS-PANEL-IN] ${panel.panel_uid} -> ${String(raw)}`);
         let msg;
         try {
           msg = JSON.parse(String(raw));
@@ -592,9 +617,11 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       }
       if (!appSockets.has(userId)) appSockets.set(userId, new Set());
       appSockets.get(userId).add(ws);
+      console.log(`[WS-APP] Mobile App Connected: user_id=${userId} (active sockets: ${appSockets.get(userId).size})`);
       sendJsonSafe(ws, { event: 'WS_CONNECTED', user_id: userId });
 
       ws.on('message', (raw) => {
+        console.log(`[WS-APP-IN] user_id=${userId} -> ${String(raw)}`);
         let msg;
         try {
           msg = JSON.parse(String(raw));
@@ -644,6 +671,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     exitPairingSession,
     sendCommandToPanel,
     pushToUserApps,
+    pushToAllAppSockets,
     pushToPanelMembers,
     handleSensorPairedEvent,
     handleAlarmTriggeredEvent,
