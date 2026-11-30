@@ -212,8 +212,19 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     clearPairingTimer(panel.id);
 
     const now = new Date().toISOString();
-    const volt = msg.battery_voltage !== undefined ? Number(msg.battery_voltage) : 3.27;
+    const volt = msg.battery_voltage !== undefined ? Number(msg.battery_voltage) : 9.0;
     const pct = voltageToPercentage(volt);
+
+    if (msg.main_address !== undefined && msg.main_address !== null) {
+      const mainHex = String(msg.main_address).trim();
+      if (mainHex) {
+        db.prepare('UPDATE panels SET main_address = ?, link_address_32bit = COALESCE(link_address_32bit, ?) WHERE id = ?').run(
+          mainHex,
+          mainHex,
+          panel.id
+        );
+      }
+    }
 
     // Deduplication / Re-pairing edge case (Section 4.1)
     if (prevHex && prevHex !== newHex) {
@@ -286,27 +297,80 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     }
 
     const hex = normalizeHexAddress(msg.sensor_address) || '01';
-    const sensor = db
+    const now = new Date().toISOString();
+    const mainAddr =
+      msg.main_address !== undefined && msg.main_address !== null && String(msg.main_address).trim()
+        ? String(msg.main_address).trim()
+        : panel.main_address || null;
+    const hasVolt =
+      msg.battery_voltage !== undefined &&
+      msg.battery_voltage !== null &&
+      !Number.isNaN(Number(msg.battery_voltage));
+    const volt = hasVolt ? Number(msg.battery_voltage) : null;
+    const pct = hasVolt ? voltageToPercentage(volt) : null;
+    const sirenActive = msg.siren_active !== false;
+
+    // Save main_address (DIP-switch address) to panels table in DB for future reference
+    if (mainAddr) {
+      db.prepare('UPDATE panels SET main_address = ?, link_address_32bit = ? WHERE id = ?').run(
+        mainAddr,
+        mainAddr,
+        panel.id
+      );
+      panel.main_address = mainAddr;
+    }
+
+    let sensor = db
       .prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?')
       .get(panel.id, hex);
+
+    // If an already-paired RF sensor triggers an alarm before being registered in DB, auto-register it at its hex_address
+    if (!sensor) {
+      let defaultFloor = db
+        .prepare('SELECT id FROM floors WHERE panel_id = ? ORDER BY sort_order ASC LIMIT 1')
+        .get(panel.id);
+      if (!defaultFloor) {
+        const flIns = db
+          .prepare('INSERT INTO floors (panel_id, floor_name, sort_order, created_at) VALUES (?, ?, 1, ?)')
+          .run(panel.id, '1st Floor', now);
+        defaultFloor = { id: flIns.lastInsertRowid };
+      }
+      const ins = db
+        .prepare(`
+          INSERT INTO sensors (panel_id, floor_id, hex_address, room_name, device_type, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at)
+          VALUES (?, ?, ?, NULL, 'smoke', 'In Alarm', ?, ?, 'Passed', 'physical_button', ?)
+        `)
+        .run(panel.id, defaultFloor.id, hex, volt ?? 9.0, pct ?? 100, now);
+      sensor = db.prepare('SELECT * FROM sensors WHERE id = ?').get(ins.lastInsertRowid);
+    }
+
+    const enrichedSensor = enrichSensor(sensor, panel.panel_uid);
     const floor =
       sensor && sensor.floor_id
         ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensor.floor_id)
         : null;
 
     const floorName = floor ? floor.floor_name : '1st Floor';
+    // Resolve user's custom sensor name from DB by sensor_address (or fallback to combined sensor UID e.g. ASPNL000001-S02)
     const sensorName =
       sensor && sensor.room_name && sensor.room_name.trim()
         ? sensor.room_name.trim()
-        : `Unknown Sensor #${hex}`;
-    const now = new Date().toISOString();
+        : enrichedSensor
+        ? enrichedSensor.display_name
+        : `Sensor ${formatHexPrefixed(hex)}`;
 
     db.prepare("UPDATE panels SET status = 'In Alarm', last_seen_at = ?, offline_since = NULL WHERE id = ?").run(
       now,
       panel.id
     );
     if (sensor) {
-      db.prepare("UPDATE sensors SET status = 'In Alarm', last_updated_at = ? WHERE id = ?").run(now, sensor.id);
+      if (hasVolt) {
+        db.prepare(
+          "UPDATE sensors SET status = 'In Alarm', battery_voltage = ?, battery_percent = ?, last_updated_at = ? WHERE id = ?"
+        ).run(volt, pct, now, sensor.id);
+      } else {
+        db.prepare("UPDATE sensors SET status = 'In Alarm', last_updated_at = ? WHERE id = ?").run(now, sensor.id);
+      }
     }
 
     let incident = db
@@ -319,9 +383,9 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       const ins = db
         .prepare(`
           INSERT INTO incidents (incident_code, panel_id, user_id, status, siren_silenced, ivr_call_status, push_sent, email_sent, raised_at)
-          VALUES (?, ?, ?, 'New', 0, 'Not Used', 1, 1, ?)
+          VALUES (?, ?, ?, 'New', ?, 'Not Used', 1, 1, ?)
         `)
-        .run(incCode, panel.id, panel.user_id, now);
+        .run(incCode, panel.id, panel.user_id, sirenActive ? 0 : 1, now);
       incident = db.prepare('SELECT * FROM incidents WHERE id = ?').get(ins.lastInsertRowid);
 
       db.prepare(`
@@ -384,7 +448,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
         }).catch(() => {});
       }
     } else if (incident) {
-      db.prepare('UPDATE incidents SET siren_silenced = 0 WHERE id = ?').run(incident.id);
+      db.prepare('UPDATE incidents SET siren_silenced = ? WHERE id = ?').run(sirenActive ? 0 : 1, incident.id);
     }
 
     if (incident) {
@@ -396,6 +460,10 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
           INSERT INTO incident_sensors (incident_id, sensor_id, floor_name, room_name, hex_address, triggered_at)
           VALUES (?, ?, ?, ?, ?, ?)
         `).run(incident.id, sensor ? sensor.id : null, floorName, sensorName, hex, now);
+      } else {
+        db.prepare(`
+          UPDATE incident_sensors SET floor_name = ?, room_name = ?, triggered_at = ? WHERE id = ?
+        `).run(floorName, sensorName, now, existsInInc.id);
       }
     }
 
@@ -404,12 +472,17 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       panel_id: panel.panel_uid,
       panel_db_id: panel.id,
       panel_name: panel.panel_name,
+      main_address: mainAddr,
       city: panel.city || 'Lahore',
+      sensor_id: sensor ? sensor.id : null,
+      sensor_uid: enrichedSensor ? enrichedSensor.sensor_uid : `${panel.panel_uid}-S${hex}`,
       sensor_address: formatHexPrefixed(hex),
       sensor_name: sensorName,
       floor_name: floorName,
       device_type: sensor ? sensor.device_type || 'smoke' : 'smoke',
-      siren_active: msg.siren_active !== false,
+      battery_voltage: hasVolt ? volt : sensor?.battery_voltage ?? null,
+      battery_percent: hasVolt ? pct : enrichedSensor?.battery_percent ?? null,
+      siren_active: sirenActive,
       incident_id: incident ? incident.id : null,
       incident: incident && getFullIncident ? getFullIncident(incident.id) : null,
       timestamp: msg.timestamp || Math.floor(Date.now() / 1000),

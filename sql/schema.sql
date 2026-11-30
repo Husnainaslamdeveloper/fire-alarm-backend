@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS panels (
     city TEXT DEFAULT 'Lahore',
     latitude REAL DEFAULT 31.4697,
     longitude REAL DEFAULT 74.4111,
+    main_address TEXT DEFAULT NULL,
     link_address_32bit TEXT DEFAULT NULL,
     status TEXT NOT NULL DEFAULT 'Working' CHECK (status IN ('Working', 'Fault', 'In Alarm', 'Offline', 'Inactive', 'Deleted')),
     wifi_ssid TEXT DEFAULT 'Home-Fiber-5G',

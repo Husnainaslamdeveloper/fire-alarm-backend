@@ -56,6 +56,7 @@ function initDatabase(forceReset = false) {
     "ALTER TABLE panels ADD COLUMN city TEXT DEFAULT 'Lahore'",
     "ALTER TABLE panels ADD COLUMN latitude REAL DEFAULT 31.4697",
     "ALTER TABLE panels ADD COLUMN longitude REAL DEFAULT 74.4111",
+    "ALTER TABLE panels ADD COLUMN main_address TEXT DEFAULT NULL",
     "ALTER TABLE sensors ADD COLUMN device_type TEXT NOT NULL DEFAULT 'smoke'",
   ];
   for (const sql of safeAlters) {

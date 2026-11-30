@@ -1409,10 +1409,20 @@ const server = http.createServer(async (req, res) => {
       if (wsBridge) {
         wsBridge.markPanelHttpSeen(panel.id);
       }
-      db.prepare("UPDATE panels SET status = CASE WHEN status = 'Offline' THEN 'Working' ELSE status END, offline_since = NULL, last_seen_at = ? WHERE id = ?").run(
-        nowIso,
-        panel.id
-      );
+      const mainAddr =
+        body.main_address !== undefined && body.main_address !== null && String(body.main_address).trim()
+          ? String(body.main_address).trim()
+          : null;
+      if (mainAddr) {
+        db.prepare(
+          "UPDATE panels SET status = CASE WHEN status = 'Offline' THEN 'Working' ELSE status END, main_address = ?, link_address_32bit = COALESCE(link_address_32bit, ?), offline_since = NULL, last_seen_at = ? WHERE id = ?"
+        ).run(mainAddr, mainAddr, nowIso, panel.id);
+        panel.main_address = mainAddr;
+      } else {
+        db.prepare(
+          "UPDATE panels SET status = CASE WHEN status = 'Offline' THEN 'Working' ELSE status END, offline_since = NULL, last_seen_at = ? WHERE id = ?"
+        ).run(nowIso, panel.id);
+      }
 
       const ev = String(body.event || 'HEARTBEAT').toUpperCase();
       const pairingActive = activePairingWindows.has(panel.id) && activePairingWindows.get(panel.id) > Date.now();
@@ -1525,7 +1535,7 @@ const server = http.createServer(async (req, res) => {
           });
         } else {
           passedCount++;
-          const newVoltage = s.battery_voltage ? Number(Math.max(2.62, s.battery_voltage - 0.01).toFixed(2)) : 3.24;
+          const newVoltage = s.battery_voltage ? Number(Math.max(0.5, s.battery_voltage - 0.01).toFixed(2)) : 9.0;
           const newPct = voltageToPercentage(newVoltage);
           db.prepare('UPDATE sensors SET battery_voltage = ?, battery_percent = ?, last_test_result = ?, last_updated_at = ? WHERE id = ?')
             .run(newVoltage, newPct, 'Passed', now, s.id);
@@ -1684,7 +1694,7 @@ const server = http.createServer(async (req, res) => {
       const rawType = String(deviceType || 'smoke').toLowerCase();
       const normType = rawType.includes('call') ? 'call' : rawType.includes('gas') ? 'gas' : 'smoke';
 
-      const initialVoltage = 3.27;
+      const initialVoltage = 9.0;
       const initialPct = 100;
       const now = new Date().toISOString();
 
@@ -2350,7 +2360,7 @@ const server = http.createServer(async (req, res) => {
       // Mark panel & sensor In Alarm + capture battery voltage (SYS-08)
       db.prepare("UPDATE panels SET status = 'In Alarm', last_seen_at = ?, offline_since = NULL WHERE id = ?").run(now, panel.id);
       if (sensor) {
-        const v = sensor.battery_voltage || 3.24;
+        const v = sensor.battery_voltage || 9.0;
         db.prepare("UPDATE sensors SET status = 'In Alarm', battery_voltage = ?, battery_percent = ?, last_updated_at = ? WHERE id = ?")
           .run(v, voltageToPercentage(v), now, sensor.id);
       }
@@ -2648,8 +2658,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (sensorHex) {
-        const cleanHex = String(sensorHex).toUpperCase().padStart(2, '0');
-        const volt = batteryVoltage !== undefined ? Number(batteryVoltage) : 3.1;
+        const cleanHex = String(sensorHex).replace(/^0x/i, '').toUpperCase().padStart(2, '0');
+        const volt = batteryVoltage !== undefined ? Number(batteryVoltage) : 9.0;
         const pct = voltageToPercentage(volt);
         db.prepare(`
           UPDATE sensors

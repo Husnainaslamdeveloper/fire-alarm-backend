@@ -5,39 +5,18 @@
 
 const crypto = require('node:crypto');
 
-// SYS-08: Voltage-to-percentage conversion table (3.3V Li-MnO2 CR123A / 3V Cell)
-const VOLTAGE_TABLE = [
-  { v: 3.30, pct: 100 },
-  { v: 3.25, pct: 94 },
-  { v: 3.20, pct: 90 },
-  { v: 3.15, pct: 85 },
-  { v: 3.10, pct: 78 },
-  { v: 3.00, pct: 65 },
-  { v: 2.90, pct: 50 },
-  { v: 2.80, pct: 35 },
-  { v: 2.70, pct: 20 },
-  { v: 2.65, pct: 15 },
-  { v: 2.55, pct: 8 },
-  { v: 2.45, pct: 2 },
-  { v: 0.00, pct: 0 },
-];
-
+// SYS-08: Voltage-to-percentage conversion (9V Battery System: 0V..9V -> 0%..100%)
+// • Out of 9.0V: percentage = round((voltage / 9.0) * 100)
+// • Any reading >= 9.0V (or > 9.0V) is clamped/rounded to 100%
+// • Any reading <= 0V is clamped to 0%
 function voltageToPercentage(voltage) {
   if (voltage === null || voltage === undefined || Number.isNaN(Number(voltage))) {
     return null; // US-FLR-06: Battery shows a dash until first reading
   }
   const v = Number(voltage);
-  if (v >= 3.30) return 100;
-  if (v <= 2.40) return 1;
-  for (let i = 0; i < VOLTAGE_TABLE.length - 1; i++) {
-    const upper = VOLTAGE_TABLE[i];
-    const lower = VOLTAGE_TABLE[i + 1];
-    if (v <= upper.v && v >= lower.v) {
-      const ratio = (v - lower.v) / (upper.v - lower.v || 1);
-      return Math.round(lower.pct + ratio * (upper.pct - lower.pct));
-    }
-  }
-  return 50;
+  if (v >= 9.0) return 100;
+  if (v <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((v / 9.0) * 100)));
 }
 
 // SYS-09: Assign unique 32-bit hex link address when linking a panel to the app
