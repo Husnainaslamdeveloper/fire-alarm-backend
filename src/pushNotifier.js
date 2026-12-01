@@ -51,8 +51,15 @@ async function dispatchExpoPush(tokens, { title, body, channelId = 'fire-alerts'
       body: JSON.stringify(messages),
     });
     const json = await res.json().catch(() => ({}));
+    const tickets = Array.isArray(json?.data) ? json.data : [];
+    const errors = tickets
+      .filter((t) => t && t.status === 'error')
+      .map((t) => t.message || t.details?.error)
+      .filter(Boolean);
     console.log(
-      `[${formatPKT(new Date().toISOString())}] 🔔 REMOTE_PUSH | "${title}" -> ${tokens.length} device(s) (HTTP ${res.status})`
+      `[${formatPKT(new Date().toISOString())}] 🔔 REMOTE_PUSH | "${title}" -> ${tokens.length} device(s) (HTTP ${res.status})${
+        errors.length ? ` | ERR: ${errors.join('; ')}` : ' | OK'
+      }`
     );
     return { sent: tokens.length, response: json };
   } catch (err) {
