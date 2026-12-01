@@ -17,6 +17,7 @@ const {
   getUserRoleForPanel,
 } = require('./db');
 const {
+  normalizeBatteryVoltage,
   voltageToPercentage,
   generate32BitLinkAddress,
   getNextAvailableHexAddress,
@@ -29,6 +30,7 @@ const {
   isGmailConfigured,
 } = require('./mailer');
 const { attachWebSocketBridge, formatHexPrefixed } = require('./wsBridge');
+const { sendPushToPanelMembers, sendPushToAllUsers } = require('./pushNotifier');
 
 function generate6DigitOtp() {
   return String(Math.floor(100000 + Math.random() * 900000));
@@ -48,6 +50,12 @@ const sseClients = new Set();
 const activePairingWindows = new Map();
 // Pending HTTP command queue for event-driven / heartbeat ESP32 panels: panelId -> 'ENTER_PAIRING_MODE' | 'SILENCE_SIREN' | 'RUN_SELF_TEST'
 const pendingPanelCommands = new Map();
+// Track when an unlinked panel was last announced over WebSocket (prevents 15s banner spam)
+const unlinkedPanelAnnouncedAt = new Map();
+// Suppress auto-detect banner briefly after user manually removes a panel
+const panelRemovedSuppressUntil = new Map();
+// Boot timestamp so watchdog never emits false Offline during first 25s after server restart
+const SERVER_BOOT_MS = Date.now();
 
 function broadcastUpdate(eventType = 'state_changed', payload = {}) {
   const msg = `data: ${JSON.stringify({ type: eventType, timestamp: new Date().toISOString(), payload })}\n\n`;
@@ -246,9 +254,13 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     const myRole = getUserRoleForPanel(p.id, user.id) || (Number(p.user_id) === Number(user.id) ? 'primary' : 'secondary');
     const primaryOwner = p.user_id ? db.prepare('SELECT id, full_name, email, primary_phone FROM users WHERE id = ?').get(p.user_id) : null;
     const memberCount = db.prepare('SELECT COUNT(*) AS cnt FROM panel_members WHERE panel_id = ?').get(p.id).cnt;
+    const isOnline = wsBridge ? wsBridge.isPanelConnected(p.id) : p.status !== 'Offline';
+    const liveStatus = p.status === 'In Alarm' ? 'In Alarm' : isOnline ? 'Working' : 'Offline';
 
     return {
       ...p,
+      status: liveStatus,
+      is_online: isOnline,
       my_role: myRole,
       primary_owner_id: p.user_id,
       primary_owner_name: primaryOwner ? primaryOwner.full_name : user.full_name,
@@ -296,7 +308,7 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
       const fl = rawFloors.find((f) => f.id === s.floor_id);
       return {
         ...s,
-        floor_name: fl ? fl.floor_name : 'Ground Floor',
+        floor_name: fl ? fl.floor_name : 'Unassigned Floor',
       };
     });
 
@@ -359,6 +371,7 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     .map((up) => ({
       ...up,
       online: wsBridge ? wsBridge.isPanelConnected(up.id) : false,
+      suppressed: (panelRemovedSuppressUntil.get(up.id) || 0) > Date.now(),
       last_seen_pkt: formatPKT(up.last_seen_at),
     }));
 
@@ -402,38 +415,58 @@ function getAdminBootstrap() {
     const sensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(p.id).map((s) => {
       const fl = floors.find((f) => f.id === s.floor_id);
       return {
-        ...enrichSensor(s),
-        floor_name: fl ? fl.floor_name : 'Ground Floor',
+        ...enrichSensor(s, p.panel_uid),
+        floor_name: fl ? fl.floor_name : 'Unassigned Floor',
       };
     });
     const openInc = db.prepare("SELECT incident_code, status FROM incidents WHERE panel_id = ? AND status != 'Closed' LIMIT 1").get(p.id);
+    const isOnline = wsBridge ? wsBridge.isPanelConnected(p.id) : p.status !== 'Offline';
+    const liveStatus = p.status === 'In Alarm' ? 'In Alarm' : isOnline ? 'Working' : 'Offline';
+    const pStreet = p.street_address || (owner ? owner.street_address : '');
+    const pCity = p.city || (owner ? owner.city : 'Lahore');
 
     return {
       ...p,
+      status: liveStatus,
+      is_online: isOnline,
       last_seen_pkt: formatPKT(p.last_seen_at),
       offline_since_pkt: formatPKT(p.offline_since),
       customer_name: owner ? owner.full_name : 'Unassigned',
       customer_email: owner ? owner.email : '—',
       customer_status: owner ? owner.account_status : 'Inactive',
-      location_name: owner && owner.location_name ? owner.location_name : p.panel_name,
-      street_address: owner ? owner.street_address : '',
+      location_name: p.panel_name || (owner && owner.location_name) || p.panel_uid,
+      street_address: pStreet,
       unit_number: owner ? owner.unit_number : '',
-      city: owner ? owner.city : 'Lahore',
+      city: pCity,
       postal_code: owner ? owner.postal_code : '',
-      full_address: owner ? `${owner.street_address}, ${owner.city}` : '',
+      full_address: pStreet ? `${pStreet}, ${pCity}` : pCity,
       primary_phone: owner ? owner.primary_phone : '—',
       secondary_phone: owner ? owner.secondary_phone : '—',
-      latitude: owner ? owner.latitude : 31.4697,
-      longitude: owner ? owner.longitude : 74.4111,
+      latitude: p.latitude || (owner ? owner.latitude : 31.4697),
+      longitude: p.longitude || (owner ? owner.longitude : 74.4111),
       registered_pkt: formatPKT(p.created_at),
       floor_count: floors.length,
       sensor_count: sensors.length,
       offline_sensor_count: sensors.filter((s) => s.status === 'Offline').length,
       active_incident_code: openInc ? openInc.incident_code : null,
-      floors: floors.map((f) => ({
-        ...f,
-        sensors: sensors.filter((s) => s.floor_id === f.id),
-      })),
+      floors: (() => {
+        const mapped = floors.map((f) => ({
+          ...f,
+          sensors: sensors.filter((s) => s.floor_id === f.id),
+        }));
+        const floorIds = new Set(floors.map((f) => f.id));
+        const unassigned = sensors.filter((s) => !s.floor_id || !floorIds.has(s.floor_id));
+        if (unassigned.length > 0) {
+          mapped.push({
+            id: 'unassigned',
+            panel_id: p.id,
+            floor_name: 'Unassigned Floor',
+            sort_order: 999,
+            sensors: unassigned,
+          });
+        }
+        return mapped;
+      })(),
       sensors,
     };
   });
@@ -1007,8 +1040,34 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ========================================================================
-    // HOMEOWNER PROFILE, PANELS, FLOORS, SENSORS & SELF-TEST
+    // HOMEOWNER PROFILE, PUSH TOKEN, PANELS, FLOORS, SENSORS & SELF-TEST
     // ========================================================================
+    if (pathname === '/api/user/push-token' && method === 'POST') {
+      const body = await parseBody(req);
+      const userId = Number(body.userId || 0);
+      const pushToken = String(body.pushToken || '').trim();
+      const platform = String(body.platform || 'Android').trim();
+      const deviceName = String(body.deviceName || `${platform} Phone`).trim();
+      if (!userId || !pushToken) {
+        return sendJson(res, 400, { error: 'userId and pushToken are required' });
+      }
+      const now = new Date().toISOString();
+      const existing = db
+        .prepare('SELECT id FROM user_devices WHERE user_id = ? AND push_token = ?')
+        .get(userId, pushToken);
+      if (existing) {
+        db.prepare('UPDATE user_devices SET last_active_at = ?, is_current = 1 WHERE id = ?').run(now, existing.id);
+      } else {
+        const userRow = db.prepare('SELECT primary_phone FROM users WHERE id = ?').get(userId);
+        db.prepare(`
+          INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, critical_alerts_enabled, dnd_override_enabled, battery_unrestricted, last_active_at)
+          VALUES (?, ?, ?, 'primary', ?, ?, 1, 1, 1, 1, ?)
+        `).run(userId, deviceName, userRow?.primary_phone || '', platform, pushToken, now);
+      }
+      console.log(`[${formatPKT(now)}] 🔔 PUSH_TOKEN_SAVED | User #${userId} (${platform}) registered for background alerts`);
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (pathname === '/api/user/profile' && method === 'PUT') {
       const body = await parseBody(req);
       const userId = Number(body.userId || 2);
@@ -1139,7 +1198,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Invalid Panel ID format. Expected format: ASPNL000000' });
       }
 
-      const panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
+      let panel = db.prepare('SELECT * FROM panels WHERE UPPER(panel_uid) = ?').get(cleanUid);
       if (!panel) {
         return sendJson(res, 404, {
           error: `Panel "${cleanUid}" has not connected to the server yet. Power on the hardware panel first.`,
@@ -1160,7 +1219,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const linkAddress32Bit = generate32BitLinkAddress();
+      const linkAddress32Bit = panel.main_address || generate32BitLinkAddress();
       const now = new Date().toISOString();
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(userId));
       const finalName = (panelName && panelName.trim()) || (user && user.location_name) || 'My Home';
@@ -1222,14 +1281,10 @@ const server = http.createServer(async (req, res) => {
             `).run(panel.id, newFloorId, os.hex_address, os.room_name, os.device_type || 'smoke', os.battery_voltage, os.battery_percent, now);
           }
         }
-      } else {
-        // Ensure 1st Floor and Ground Floor exist on a newly linked panel
-        const existingFloors = db.prepare('SELECT COUNT(*) AS cnt FROM floors WHERE panel_id = ?').get(panel.id).cnt;
-        if (existingFloors === 0) {
-          db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 1)').run(panel.id, '1st Floor');
-          db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 2)').run(panel.id, 'Ground Floor');
-        }
       }
+      // Do NOT auto-seed fake floors; floors are created only when the user actually adds or assigns one!
+      unlinkedPanelAnnouncedAt.delete(panel.id);
+      panelRemovedSuppressUntil.delete(panel.id);
 
       writeHistoryEvent({
         panelId: panel.id,
@@ -1265,8 +1320,6 @@ const server = http.createServer(async (req, res) => {
 
       db.prepare('DELETE FROM sensors WHERE panel_id = ?').run(panelId);
       db.prepare('DELETE FROM floors WHERE panel_id = ?').run(panelId);
-      db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 1)').run(panelId, '1st Floor');
-      db.prepare('INSERT INTO floors (panel_id, floor_name, sort_order) VALUES (?, ?, 2)').run(panelId, 'Ground Floor');
 
       writeHistoryEvent({
         panelId: panel.id,
@@ -1336,9 +1389,25 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'DELETE' && parts.length === 3) {
         const { userId = 2 } = await parseBody(req);
-        // US-PNL-08: Unlink from user app; admin keeps historical audit/incident record
+        // US-PNL-08: Unlink from user app & clear membership/sensors/floors; Admin keeps historical audit & incident records
+        db.prepare('DELETE FROM panel_members WHERE panel_id = ?').run(panelId);
+        db.prepare('DELETE FROM sensors WHERE panel_id = ?').run(panelId);
+        db.prepare('DELETE FROM floors WHERE panel_id = ?').run(panelId);
         db.prepare('UPDATE panels SET user_id = NULL, link_address_32bit = NULL WHERE id = ?').run(panelId);
-        const remainingCount = db.prepare('SELECT COUNT(*) AS cnt FROM panels WHERE user_id = ?').get(Number(userId)).cnt;
+        activePairingWindows.delete(panelId);
+        pendingPanelCommands.delete(panelId);
+        unlinkedPanelAnnouncedAt.delete(panelId);
+        // Suppress immediate re-notification banner for 2 minutes after user intentionally removes this panel
+        panelRemovedSuppressUntil.set(panelId, Date.now() + 120000);
+
+        const remainingCount = db
+          .prepare(`
+            SELECT COUNT(DISTINCT p.id) AS cnt
+            FROM panels p
+            LEFT JOIN panel_members pm ON pm.panel_id = p.id
+            WHERE p.status != 'Deleted' AND (p.user_id = ? OR pm.user_id = ?)
+          `)
+          .get(Number(userId), Number(userId)).cnt;
         if (remainingCount === 0) {
           db.prepare("UPDATE users SET account_status = 'Inactive' WHERE id = ?").run(Number(userId));
         }
@@ -1348,10 +1417,10 @@ const server = http.createServer(async (req, res) => {
           actorRole: 'Homeowner',
           actionType: 'PANEL_UNLINKED',
           panelUid: panel.panel_uid,
-          details: `Panel ${panel.panel_uid} removed from homeowner app; 32-bit link cleared. Historical records preserved for Admin.`,
+          details: `Panel ${panel.panel_uid} removed from homeowner app; membership, sensors & floors cleared. Historical records preserved for Admin.`,
         });
 
-        broadcastUpdate('panel_removed', { panelId });
+        broadcastUpdate('panel_removed', { panelId, panelUid: panel.panel_uid });
         return sendJson(res, 200, getHomeownerBootstrap(Number(userId)));
       }
     }
@@ -1396,8 +1465,29 @@ const server = http.createServer(async (req, res) => {
     // to https://<domain>/api/firmware/event with { "panel_id": "ASPNL000000", "event": "SENSOR_PAIRED", "sensor_address": "0x01" }
     if (pathname === '/api/firmware/event' && method === 'POST') {
       const body = await parseBody(req);
-      console.log(`[FIRMWARE-HTTP-IN] ${new Date().toISOString()} | POST /api/firmware/event | JSON: ${JSON.stringify(body)}`);
       const cleanUid = String(body.panel_id || body.panelUid || '').trim().toUpperCase();
+      const rawEv = String(body.event || 'HEARTBEAT').toUpperCase();
+      const logBits = [`Panel: ${cleanUid || 'UNKNOWN'}`];
+      if (body.main_address) logBits.push(`Main: ${body.main_address}`);
+      if (body.sensor_address) logBits.push(`Sensor: ${body.sensor_address}`);
+      if (body.battery_voltage !== undefined && body.battery_voltage !== null) {
+        const normV = normalizeBatteryVoltage(body.battery_voltage);
+        logBits.push(`Batt: ${normV.toFixed(2)}V (${voltageToPercentage(normV)}%)`);
+      }
+      if (body.siren_active !== undefined) logBits.push(`Siren: ${body.siren_active ? 'ON' : 'OFF'}`);
+      const evIcon =
+        rawEv === 'ALARM_TRIGGERED'
+          ? '🔥'
+          : rawEv === 'SENSOR_PAIRED'
+          ? '✅'
+          : rawEv === 'PAIRING_MODE_ACTIVE'
+          ? '📡'
+          : rawEv === 'SIREN_SILENCED'
+          ? '🔕'
+          : rawEv === 'SELF_TEST_RESULT'
+          ? '🧪'
+          : '❤️';
+      console.log(`[${formatPKT(new Date().toISOString())}] ${evIcon} ${rawEv} | ${logBits.join(' | ')}`);
       if (!cleanUid) {
         return sendJson(res, 400, { error: 'panel_id is required (e.g. ASPNL000000)' });
       }
@@ -1438,19 +1528,33 @@ const server = http.createServer(async (req, res) => {
       const ev = String(body.event || 'HEARTBEAT').toUpperCase();
       const wasOffline = panel.status === 'Offline';
       const pairingActive = activePairingWindows.has(panel.id) && activePairingWindows.get(panel.id) > Date.now();
-      let nextCmd = pendingPanelCommands.get(panel.id) || (pairingActive ? 'ENTER_PAIRING_MODE' : 'NORMAL_MODE');
+      let nextCmd = pendingPanelCommands.get(panel.id) || 'NORMAL_MODE';
 
-      // Broadcast real-time discovery notification when an UNLINKED hardware panel is powered ON or in pairing mode
+      // Broadcast real-time discovery notification ONLY when an UNLINKED hardware panel first boots/connects
+      // or explicitly enters PAIRING_MODE_ACTIVE (prevents spamming every 15s and respects manual removal)
       if (!panel.user_id && wsBridge) {
-        wsBridge.pushToAllAppSockets({
-          event: 'UNLINKED_PANEL_DETECTED',
-          panel_id: panel.panel_uid,
-          panel_db_id: panel.id,
-          panel_name: panel.panel_name,
-          main_address: panel.main_address || mainAddr || '0x01',
-          source_event: ev,
-          timestamp: Math.floor(Date.now() / 1000),
-        });
+        const suppressed = (panelRemovedSuppressUntil.get(panel.id) || 0) > Date.now();
+        const lastAnnounced = unlinkedPanelAnnouncedAt.get(panel.id) || 0;
+        const shouldAnnounce =
+          !suppressed && (ev === 'PAIRING_MODE_ACTIVE' || wasOffline || lastAnnounced === 0);
+        if (shouldAnnounce) {
+          unlinkedPanelAnnouncedAt.set(panel.id, Date.now());
+          wsBridge.pushToAllAppSockets({
+            event: 'UNLINKED_PANEL_DETECTED',
+            panel_id: panel.panel_uid,
+            panel_db_id: panel.id,
+            panel_name: panel.panel_name,
+            main_address: panel.main_address || mainAddr || '0x01',
+            source_event: ev,
+            timestamp: Math.floor(Date.now() / 1000),
+          });
+          sendPushToAllUsers({
+            title: `🟢 Panel ${panel.panel_uid} Ready to Pair`,
+            body: `Hardware panel ${panel.panel_uid} is powered ON. Tap to add it to your account.`,
+            channelId: 'panel-status',
+            data: { targetScreen: 'FD-14', detectedPanelUid: panel.panel_uid },
+          }).catch(() => {});
+        }
       } else if (wasOffline && panel.user_id && wsBridge) {
         wsBridge.pushToPanelMembers(panel.id, {
           event: 'PANEL_ONLINE',
@@ -1458,6 +1562,12 @@ const server = http.createServer(async (req, res) => {
           panel_db_id: panel.id,
           panel_name: panel.panel_name,
         });
+        sendPushToPanelMembers(panel.id, {
+          title: `🟢 Panel Back Online — ${panel.panel_name}`,
+          body: `${panel.panel_uid} reconnected to Wi-Fi and monitoring is active.`,
+          channelId: 'panel-status',
+          data: { targetScreen: 'FD-15', panelUid: panel.panel_uid },
+        }).catch(() => {});
         broadcastUpdate('panel_online', { panelId: panel.id, panelUid: panel.panel_uid });
       }
 
@@ -1477,7 +1587,7 @@ const server = http.createServer(async (req, res) => {
         pendingPanelCommands.delete(panel.id);
         const rawHex = String(body.sensor_address || '0x01').trim().replace(/^0x/i, '').toUpperCase().padStart(2, '0');
         const hasV = body.battery_voltage !== undefined && body.battery_voltage !== null && !Number.isNaN(Number(body.battery_voltage));
-        const volt = hasV ? Number(body.battery_voltage) : 9.0;
+        const volt = hasV ? normalizeBatteryVoltage(body.battery_voltage) : 9.0;
         const pct = voltageToPercentage(volt);
         let sensorRow = db.prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?').get(panel.id, rawHex);
         if (sensorRow) {
@@ -1589,9 +1699,14 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Consume one-shot commands (SILENCE_SIREN, RUN_SELF_TEST) after delivering in HEARTBEAT response
-      if (nextCmd === 'SILENCE_SIREN' || nextCmd === 'RUN_SELF_TEST') {
+      // Consume delivered one-shot commands immediately so panel NEVER loops back into Pairing / Test / Silence twice
+      if (
+        nextCmd === 'ENTER_PAIRING_MODE' ||
+        nextCmd === 'SILENCE_SIREN' ||
+        nextCmd === 'RUN_SELF_TEST'
+      ) {
         pendingPanelCommands.delete(panel.id);
+        console.log(`[${formatPKT(nowIso)}] 📤 CMD_DELIVERED | ${nextCmd} -> Panel: ${panel.panel_uid}`);
       }
 
       broadcastUpdate('panel_heartbeat', { panelId: panel.id, panelUid: panel.panel_uid, status: 'Working' });
@@ -1609,7 +1724,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname.match(/^\/api\/panels\/\d+\/pairing-mode$/) && method === 'POST') {
       const panelId = Number(pathname.split('/')[3]);
       const { userId = null, timeout_sec = 60 } = await parseBody(req);
-      console.log(`[PAIRING-MODE-START] PanelDB#${panelId} | userId=${userId} | timeout=${timeout_sec}s`);
+      console.log(`[${formatPKT(new Date().toISOString())}] 📡 APP_PAIRING_START | PanelDB#${panelId} | User #${userId || '—'} | Window: ${timeout_sec}s`);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
       const hardwareOnline = wsBridge ? wsBridge.isPanelConnected(panel.id) : false;
@@ -1639,7 +1754,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, panelId, panelUid: panel.panel_uid });
     }
 
-    // Run System Self-Test (FD-27..28 / US-27..28 / SYS-12)
+    // Run Real Hardware System Self-Test (FD-27..28 / US-27..28 / SYS-12)
+    // Sends CMD: RUN_SELF_TEST to the physical panel and sets sensors to 'Pending' (Waiting)
+    // until real RF SELF_TEST_RESULT events arrive from the hardware!
     if (pathname.match(/^\/api\/panels\/\d+\/self-test$/) && method === 'POST') {
       const panelId = Number(pathname.split('/')[3]);
       const { userId = 2 } = await parseBody(req);
@@ -1649,6 +1766,20 @@ const server = http.createServer(async (req, res) => {
       if (panel.status === 'Offline' || (wsBridge && !wsBridge.isPanelConnected(panel.id))) {
         return sendJson(res, 400, { error: 'Cannot run self-test while panel is offline. Check panel power and Wi-Fi.' });
       }
+
+      const sensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(panelId);
+      if (sensors.length === 0) {
+        return sendJson(res, 400, {
+          error: 'No paired sensors or call points found on this panel. Pair at least one device before running a test.',
+          noSensors: true,
+        });
+      }
+
+      const now = new Date().toISOString();
+      // Reset all sensors on this panel to 'Pending' (Waiting for real physical test press)
+      db.prepare("UPDATE sensors SET last_test_result = 'Pending' WHERE panel_id = ?").run(panelId);
+
+      // Queue RUN_SELF_TEST command for ESP32 panel (delivered on next heartbeat or WS)
       pendingPanelCommands.set(panel.id, 'RUN_SELF_TEST');
       if (wsBridge) {
         wsBridge.sendCommandToPanel(panel.id, {
@@ -1658,80 +1789,23 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const sensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(panelId);
-      if (sensors.length === 0) {
-        return sendJson(res, 400, {
-          error: 'No paired sensors or call points found on this panel. Pair at least one device before running a test.',
-          noSensors: true,
-        });
-      }
-      const now = new Date().toISOString();
-      const results = [];
-      let passedCount = 0;
-      let noResponseCount = 0;
-
-      for (const s of sensors) {
-        if (s.status === 'Offline') {
-          noResponseCount++;
-          db.prepare('UPDATE sensors SET last_test_result = ?, last_updated_at = ? WHERE id = ?').run('No response', now, s.id);
-          results.push({
-            id: s.id,
-            hex_address: s.hex_address,
-            room_name: s.room_name || `Unnamed (Addr ${s.hex_address})`,
-            result: 'No response',
-            battery_voltage: s.battery_voltage,
-            battery_percent: s.battery_percent,
-          });
-        } else {
-          passedCount++;
-          const newVoltage = s.battery_voltage ? Number(Math.max(0.5, s.battery_voltage - 0.01).toFixed(2)) : 9.0;
-          const newPct = voltageToPercentage(newVoltage);
-          db.prepare('UPDATE sensors SET battery_voltage = ?, battery_percent = ?, last_test_result = ?, last_updated_at = ? WHERE id = ?')
-            .run(newVoltage, newPct, 'Passed', now, s.id);
-          results.push({
-            id: s.id,
-            hex_address: s.hex_address,
-            room_name: s.room_name || `Unnamed (Addr ${s.hex_address})`,
-            result: 'Passed',
-            battery_voltage: newVoltage,
-            battery_percent: newPct,
-          });
-        }
-      }
-
-      // SYS-12: Stored strictly as a Test, NEVER triggers emergency call, email, or admin fire alert
-      writeHistoryEvent({
-        panelId: panel.id,
-        userId: Number(userId),
-        eventType: 'self_test',
-        title: `System Self-Test Completed (${passedCount}/${sensors.length} Passed)`,
-        locationText: `${panel.panel_name} • ${panel.panel_uid}`,
-        outcomeText: noResponseCount > 0 ? `${passedCount} Passed, ${noResponseCount} No Response` : 'All Sensors Passed',
-        durationText: '8s',
-        detailsObj: { passed: passedCount, noResponse: noResponseCount, sensors: results },
-      });
+      console.log(
+        `[${formatPKT(now)}] 🧪 SELF_TEST_STARTED | Panel: ${panel.panel_uid} | Sensors: ${sensors.length} (Waiting for physical sensor test press)`
+      );
 
       writeAuditLog({
         actorName: 'Homeowner',
         actorRole: 'Homeowner',
-        actionType: 'SELF_TEST_EXECUTED',
+        actionType: 'SELF_TEST_STARTED',
         panelUid: panel.panel_uid,
-        details: `Self-test completed on ${panel.panel_uid}: ${passedCount}/${sensors.length} passed. Battery voltages updated (SYS-08). Emergency dispatch suppressed per SYS-12.`,
+        details: `Hardware self-test initiated on ${panel.panel_uid} (${sensors.length} sensor(s)). Waiting for physical RF test responses.`,
       });
 
-      notifyPanelPrimaryOwner({
-        panelId: panel.id,
-        actorUserId: Number(userId),
-        actionTitle: 'System Self-Test Executed on Panel',
-        targetDetails: `${passedCount}/${sensors.length} Devices Passed on ${panel.panel_name} (${panel.panel_uid})`,
-      });
-
-      broadcastUpdate('self_test_completed', { panelId });
+      broadcastUpdate('self_test_started', { panelId, panelUid: panel.panel_uid });
       return sendJson(res, 200, {
         ok: true,
-        results,
-        passedCount,
-        noResponseCount,
+        waitingForHardware: true,
+        panelUid: panel.panel_uid,
         totalCount: sensors.length,
         bootstrap: getHomeownerBootstrap(Number(userId), panelId),
       });
@@ -2850,7 +2924,7 @@ wsBridge = attachWebSocketBridge(server, {
 // Automatically marks the panel 'Offline', notifies Mobile App via WebSocket, and updates Admin Console via SSE.
 setInterval(() => {
   try {
-    if (!wsBridge) return;
+    if (!wsBridge || Date.now() - SERVER_BOOT_MS < 25000) return;
     const workingPanels = db.prepare("SELECT * FROM panels WHERE status = 'Working'").all();
     for (const p of workingPanels) {
       if (!wsBridge.isPanelConnected(p.id)) {
@@ -2859,7 +2933,8 @@ setInterval(() => {
           offNow,
           p.id
         );
-        console.log(`[WATCHDOG-OFFLINE] Panel ${p.panel_uid} (DB#${p.id}) went Offline (no heartbeat/WS).`);
+        console.log(`[${formatPKT(new Date().toISOString())}] 🔴 PANEL_OFFLINE | Panel: ${p.panel_uid} (No heartbeat for >35s)`);
+        unlinkedPanelAnnouncedAt.delete(p.id);
         if (p.user_id) {
           writeHistoryEvent({
             panelId: p.id,
@@ -2875,6 +2950,13 @@ setInterval(() => {
             panel_db_id: p.id,
             panel_name: p.panel_name,
           });
+          sendPushToPanelMembers(p.id, {
+            title: `🔴 Panel Offline — ${p.panel_name}`,
+            body: `${p.panel_uid} lost power or Wi-Fi connection. Check panel immediately.`,
+            channelId: 'fire-alerts',
+            priority: 'high',
+            data: { targetScreen: 'FD-13', panelUid: p.panel_uid },
+          }).catch(() => {});
         }
         broadcastUpdate('panel_offline', { panelId: p.id, panelUid: p.panel_uid });
       }
@@ -2882,7 +2964,7 @@ setInterval(() => {
   } catch (err) {
     console.error('[WATCHDOG-ERROR]', err.message);
   }
-}, 10000);
+}, 5000);
 
 server.listen(PORT, () => {
   console.log(`====================================================================`);

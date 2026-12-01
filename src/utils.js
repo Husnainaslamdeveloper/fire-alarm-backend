@@ -6,14 +6,29 @@
 const crypto = require('node:crypto');
 
 // SYS-08: Voltage-to-percentage conversion (9V Battery System: 0V..9V -> 0%..100%)
+// • Hardware RF sensors send integer volts (e.g. 8 for 8V, 9 for 9V). Older V3 firmware
+//   divided that byte by 100.0f (producing 0.05..0.12). normalizeBatteryVoltage() recovers
+//   real volts seamlessly for both old and updated firmware!
 // • Out of 9.0V: percentage = round((voltage / 9.0) * 100)
 // • Any reading >= 9.0V (or > 9.0V) is clamped/rounded to 100%
 // • Any reading <= 0V is clamped to 0%
-function voltageToPercentage(voltage) {
+function normalizeBatteryVoltage(voltage) {
   if (voltage === null || voltage === undefined || Number.isNaN(Number(voltage))) {
+    return null;
+  }
+  const raw = Number(voltage);
+  if (raw > 0 && raw <= 0.15) {
+    // Recover integer volts from firmware that did rawVoltage / 100.0f (e.g. 0.08 -> 8.0V)
+    return Number((raw * 100).toFixed(2));
+  }
+  return Number(raw.toFixed(2));
+}
+
+function voltageToPercentage(voltage) {
+  const v = normalizeBatteryVoltage(voltage);
+  if (v === null) {
     return null; // US-FLR-06: Battery shows a dash until first reading
   }
-  const v = Number(voltage);
   if (v >= 9.0) return 100;
   if (v <= 0) return 0;
   return Math.max(0, Math.min(100, Math.round((v / 9.0) * 100)));
@@ -57,6 +72,7 @@ function formatPKT(isoString) {
 }
 
 module.exports = {
+  normalizeBatteryVoltage,
   voltageToPercentage,
   generate32BitLinkAddress,
   getNextAvailableHexAddress,
