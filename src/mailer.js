@@ -81,7 +81,7 @@ async function sendOtpEmail({ to, code, purpose = 'signup', fullName = '' }) {
         <div style="background: #EFF6FF; border: 2px solid #93C5FD; border-radius: 14px; padding: 16px; margin: 18px 0;">
           <span style="font-size: 32px; font-weight: 900; letter-spacing: 8px; color: #2563EB;">${code}</span>
         </div>
-        <p style="margin: 14px 0 0; color: #64748B; font-size: 12px;">This code expires in 10 minutes. If you didn't request this, you can safely ignore this email.</p>
+        <p style="margin: 14px 0 0; color: #64748B; font-size: 12px;">This code expires in 60 seconds. If you didn't request this, you can safely ignore this email.</p>
       </div>
     </div>
   `;
@@ -92,7 +92,7 @@ async function sendOtpEmail({ to, code, purpose = 'signup', fullName = '' }) {
       from: `"${fromName}" <${gmailUser}>`,
       to,
       subject,
-      text: `${greeting}\n\n${intro}\n\nYour 6-digit code: ${code}\n\nThis code expires in 10 minutes.`,
+      text: `${greeting}\n\n${intro}\n\nYour 6-digit code: ${code}\n\nThis code expires in 60 seconds.`,
       html,
     });
     console.log(`[MAILER] ✓ Sent ${purpose} OTP email to ${to}`);
@@ -149,7 +149,7 @@ async function sendPanelActivityEmail({
           </div>
         </div>
         <p style="margin: 0; color: #64748B; font-size: 12px;">
-          You are receiving this email because you are the Primary Owner of panel <strong>${panelUid}</strong>. You can manage Secondary and Guest access per panel in the Alert Shepherd app under <em>Users &amp; Access</em>.
+          You are receiving this email because you are the Primary Owner of panel <strong>${panelUid}</strong>. You can manage Guest access per panel in the Alert Shepherd app under <em>Users &amp; Access</em>.
         </p>
       </div>
     </div>
@@ -269,10 +269,53 @@ async function sendFireAlarmEmail({
   }
 }
 
+async function sendOperatorWelcomeEmail({ to, fullName = 'Operator', password = '' }) {
+  const fromName = process.env.EMAIL_FROM_NAME || 'Alert Shepherd';
+  const gmailUser = (process.env.GMAIL_USER || '').trim();
+  if (!isGmailConfigured() || !to || !to.includes('@')) {
+    return { sent: false, reason: 'Gmail not configured or invalid recipient' };
+  }
+  const subject = `Alert Shepherd — Your Monitoring Operator Account Credentials`;
+  const html = `
+    <div style="font-family: Inter, -apple-system, Segoe UI, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #F8FAFC; border-radius: 16px;">
+      <div style="background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 26px;">
+        <h2 style="margin: 0 0 10px; color: #0F172A; font-size: 20px; font-weight: 900;">🛡️ Alert Shepherd Operator Account</h2>
+        <p style="margin: 0 0 14px; color: #334155; font-size: 14px; line-height: 1.5;">
+          Hi <strong>${fullName}</strong>,<br/>
+          An Administrator has created your Monitoring Operator account for the Alert Shepherd Admin Console.
+        </p>
+        <div style="background: #EFF6FF; border: 1.5px solid #93C5FD; border-radius: 12px; padding: 14px; margin-bottom: 14px; font-size: 13.5px; color: #1E293B; line-height: 1.6;">
+          <strong>Console URL:</strong> https://admin.alertshepherd.com<br/>
+          <strong>Email:</strong> ${to}<br/>
+          <strong>Temporary Password:</strong> ${password}<br/>
+          <strong>Role:</strong> OPERATOR
+        </div>
+        <p style="margin: 0; color: #64748B; font-size: 12px;">
+          Please sign in and keep your credentials secure.
+        </p>
+      </div>
+    </div>
+  `;
+  try {
+    const transporter = getTransporter();
+    await transporter.sendMail({
+      from: `"${fromName}" <${gmailUser}>`,
+      to,
+      subject,
+      text: `Hi ${fullName},\n\nYour Alert Shepherd Operator account is ready.\nURL: https://admin.alertshepherd.com\nEmail: ${to}\nPassword: ${password}\nRole: OPERATOR`,
+      html,
+    });
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, reason: err.message };
+  }
+}
+
 module.exports = {
   isGmailConfigured,
   sendOtpEmail,
   sendPanelActivityEmail,
   sendPanelInviteEmail,
   sendFireAlarmEmail,
+  sendOperatorWelcomeEmail,
 };

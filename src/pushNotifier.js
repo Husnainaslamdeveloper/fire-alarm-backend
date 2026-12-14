@@ -5,7 +5,7 @@
 // ============================================================================
 
 const { db, getPanelMemberUserIds } = require('./db');
-const { formatPKT } = require('./utils');
+const { formatPKT, isRealExpoPushToken } = require('./utils');
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
@@ -18,25 +18,29 @@ function getValidExpoTokensForUserIds(userIds = []) {
       `SELECT DISTINCT push_token FROM user_devices WHERE user_id IN (${placeholders}) AND push_token LIKE 'ExponentPushToken[%]'`
     )
     .all(...cleanIds);
-  return rows.map((r) => r.push_token).filter(Boolean);
+  return rows.map((r) => r.push_token).filter((t) => isRealExpoPushToken(t));
 }
 
 function getAllValidExpoTokens() {
   const rows = db
     .prepare("SELECT DISTINCT push_token FROM user_devices WHERE push_token LIKE 'ExponentPushToken[%]'")
     .all();
-  return rows.map((r) => r.push_token).filter(Boolean);
+  return rows.map((r) => r.push_token).filter((t) => isRealExpoPushToken(t));
 }
 
-async function dispatchExpoPush(tokens, { title, body, channelId = 'fire-alerts', priority = 'high', data = {} }) {
-  if (!tokens || tokens.length === 0) return { sent: 0 };
-  const messages = tokens.map((to) => ({
+async function dispatchExpoPush(tokens, { title, body, channelId = 'fire-alerts-v2', priority = 'high', data = {} }) {
+  const cleanTokens = (tokens || []).filter((t) => isRealExpoPushToken(t));
+  if (cleanTokens.length === 0) return { sent: 0 };
+  const isFire = String(channelId || '').includes('fire-alerts');
+  const resolvedChannel = isFire ? 'fire-alerts-v2' : channelId;
+  const messages = cleanTokens.map((to) => ({
     to,
     title,
     body,
-    sound: 'default',
-    priority,
-    channelId,
+    sound: isFire ? 'siren.wav' : 'default',
+    priority: 'high',
+    ttl: isFire ? 120 : 60,
+    channelId: resolvedChannel,
     data,
   }));
 
@@ -57,11 +61,11 @@ async function dispatchExpoPush(tokens, { title, body, channelId = 'fire-alerts'
       .map((t) => t.message || t.details?.error)
       .filter(Boolean);
     console.log(
-      `[${formatPKT(new Date().toISOString())}] 🔔 REMOTE_PUSH | "${title}" -> ${tokens.length} device(s) (HTTP ${res.status})${
+      `[${formatPKT(new Date().toISOString())}] 🔔 REMOTE_PUSH | "${title}" -> ${cleanTokens.length} device(s) (HTTP ${res.status})${
         errors.length ? ` | ERR: ${errors.join('; ')}` : ' | OK'
       }`
     );
-    return { sent: tokens.length, response: json };
+    return { sent: cleanTokens.length, response: json };
   } catch (err) {
     console.error(`[PUSH-ERROR] ${err.message}`);
     return { sent: 0, error: err.message };

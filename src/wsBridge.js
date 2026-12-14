@@ -16,6 +16,7 @@ const {
   writeAuditLog,
   writeHistoryEvent,
   createAdminNotification,
+  createNotificationsForPanelMembers,
   enrichSensor,
   getPanelMemberUserIds,
 } = require('./db');
@@ -91,8 +92,8 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     const ws = panelSockets.get(id);
     if (ws && ws.readyState === 1) return true;
     const lastHttp = panelHttpHeartbeats.get(id);
-    // Allow 75s grace while panel is inside 60s pairing_mode(), otherwise 45s (3 missed 15s heartbeats)
-    const timeoutMs = panelListeningConfirmed.get(id) ? 75000 : 45000;
+    // Allow 75s grace while panel is inside 60s pairing_mode(), otherwise 35s (~2 missed 15s heartbeats)
+    const timeoutMs = panelListeningConfirmed.get(id) ? 75000 : 35000;
     if (lastHttp && Date.now() - lastHttp < timeoutMs) return true;
     return false;
   }
@@ -328,7 +329,24 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       timestamp: Math.floor(Date.now() / 1000),
     };
 
+    createAdminNotification({
+      category: 'system',
+      title: `Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
+      body: `RF Sensor ${eventPayload.sensor_address} paired on ${panel.panel_uid} (Battery ${enriched.battery_percent}%).`,
+      panelId: panel.id,
+      targetScreen: 'W-13',
+    });
+
     if (panel.user_id) {
+      createNotificationsForPanelMembers(panel.id, {
+        panelUid: panel.panel_uid,
+        eventType: 'sensor_paired',
+        title: `New Sensor Paired — ${panel.panel_name}`,
+        body: `Sensor ${eventPayload.sensor_address} paired (Battery ${enriched.battery_percent}%). Tap to assign Floor & Name.`,
+        tone: 'safe',
+        targetScreen: 'FD-23',
+        meta: { sensorId: sensorRow.id, panelId: panel.id, panelUid: panel.panel_uid },
+      });
       pushToPanelMembers(panel.id, eventPayload);
       sendPushToPanelMembers(panel.id, {
         title: `✅ New Sensor Paired — ${panel.panel_name}`,
@@ -500,6 +518,14 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
         }).catch(() => {});
       }
     } else if (incident) {
+      // Guard against trailing duplicate RF packets within 10s of silencing an active incident
+      const silencedMs = incident.siren_silenced_at
+        ? new Date(incident.siren_silenced_at.endsWith('Z') ? incident.siren_silenced_at : incident.siren_silenced_at + 'Z').getTime()
+        : 0;
+      const recentlySilenced = Boolean(incident.siren_silenced) && silencedMs && Date.now() - silencedMs < 10000;
+      if (recentlySilenced) {
+        return { ok: true, skippedDuplicateAfterSilence: true };
+      }
       db.prepare('UPDATE incidents SET siren_silenced = ? WHERE id = ?').run(sirenActive ? 0 : 1, incident.id);
     }
 
@@ -540,11 +566,22 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       timestamp: msg.timestamp || Math.floor(Date.now() / 1000),
     };
 
+    if (panel.user_id) {
+      createNotificationsForPanelMembers(panel.id, {
+        panelUid: panel.panel_uid,
+        eventType: 'fire_alarm',
+        title: `🔥 FIRE ALARM! — ${panel.panel_name} (${panel.city || 'Lahore'})`,
+        body: `${floorName} • ${sensorName} (${formatHexPrefixed(hex)}) triggered! Battery: ${eventPayload.battery_percent ?? '—'}%`,
+        tone: 'danger',
+        targetScreen: 'FD-29',
+        meta: { incidentId: incident ? incident.id : null, panelId: panel.id, panelUid: panel.panel_uid },
+      });
+    }
     pushToPanelMembers(panel.id, eventPayload);
     sendPushToPanelMembers(panel.id, {
       title: `🔥 FIRE ALARM! — ${panel.panel_name} (${panel.city || 'Lahore'})`,
       body: `${floorName} • ${sensorName} (${formatHexPrefixed(hex)}) triggered! Battery: ${eventPayload.battery_percent ?? '—'}%`,
-      channelId: 'fire-alerts',
+      channelId: 'fire-alerts-v2',
       priority: 'high',
       data: {
         targetScreen: 'FD-29',

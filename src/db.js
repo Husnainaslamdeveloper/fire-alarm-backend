@@ -53,11 +53,13 @@ function initDatabase(forceReset = false) {
     "ALTER TABLE user_devices ADD COLUMN phone_number TEXT DEFAULT '+92 301 7654321'",
     "ALTER TABLE user_devices ADD COLUMN access_role TEXT NOT NULL DEFAULT 'primary'",
     "ALTER TABLE panels ADD COLUMN street_address TEXT DEFAULT 'House 12, Street 5, DHA'",
+    "ALTER TABLE panels ADD COLUMN manual_address TEXT DEFAULT ''",
     "ALTER TABLE panels ADD COLUMN city TEXT DEFAULT 'Lahore'",
     "ALTER TABLE panels ADD COLUMN latitude REAL DEFAULT 31.4697",
     "ALTER TABLE panels ADD COLUMN longitude REAL DEFAULT 74.4111",
     "ALTER TABLE panels ADD COLUMN main_address TEXT DEFAULT NULL",
     "ALTER TABLE sensors ADD COLUMN device_type TEXT NOT NULL DEFAULT 'smoke'",
+    "ALTER TABLE users ADD COLUMN deleted_original_email TEXT DEFAULT NULL",
   ];
   for (const sql of safeAlters) {
     try {
@@ -66,6 +68,56 @@ function initDatabase(forceReset = false) {
       // Column already exists
     }
   }
+
+  // Per-user persistent notifications (Read/Unread/Delete + Unread Numeric Badge)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      panel_id INTEGER DEFAULT NULL,
+      panel_uid TEXT DEFAULT '',
+      event_type TEXT NOT NULL DEFAULT 'system',
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      tone TEXT NOT NULL DEFAULT 'info',
+      target_screen TEXT NOT NULL DEFAULT 'FD-15',
+      meta_json TEXT DEFAULT '{}',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+  `);
+
+  // Soft-deleted panel history snapshots so Admin Panels Directory "Deleted" tab shows removed panels
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_panels (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      panel_id INTEGER DEFAULT NULL,
+      panel_uid TEXT NOT NULL,
+      panel_name TEXT NOT NULL DEFAULT '',
+      owner_user_id INTEGER DEFAULT NULL,
+      owner_name TEXT DEFAULT '',
+      owner_email TEXT DEFAULT '',
+      owner_phone TEXT DEFAULT '',
+      city TEXT DEFAULT '',
+      street_address TEXT DEFAULT '',
+      main_address TEXT DEFAULT '',
+      sensor_count INTEGER NOT NULL DEFAULT 0,
+      floor_count INTEGER NOT NULL DEFAULT 0,
+      deleted_by_name TEXT DEFAULT '',
+      deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  // Clean up any legacy fake seed push tokens (ExponentPushToken[pri-*] / [sec-*]) so Expo Push API never errors
+  try {
+    db.exec("DELETE FROM user_devices WHERE push_token LIKE 'ExponentPushToken[pri-%' OR push_token LIKE 'ExponentPushToken[sec-%'");
+  } catch {}
+
+  // Migrate any legacy 'secondary' members to 'guest' (only Primary & Guest roles exist)
+  try {
+    db.exec("UPDATE panel_members SET access_role = 'guest' WHERE access_role = 'secondary'");
+  } catch {}
 
   const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get();
   if (!countRow || countRow.cnt === 0) {
@@ -147,6 +199,48 @@ function createAdminNotification({ category, title, body, incidentId = null, pan
   `).run(category, title, body, incidentId, panelId, targetScreen, now);
 }
 
+// Helper to create a persistent per-user notification (FD-32 Read/Unread + Bell Badge)
+function createUserNotification({
+  userId,
+  panelId = null,
+  panelUid = '',
+  eventType = 'system',
+  title,
+  body = '',
+  tone = 'info',
+  targetScreen = 'FD-15',
+  meta = {},
+}) {
+  if (!userId || !title) return null;
+  const now = new Date().toISOString();
+  const info = db
+    .prepare(`
+      INSERT INTO user_notifications (user_id, panel_id, panel_uid, event_type, title, body, tone, target_screen, meta_json, is_read, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `)
+    .run(
+      Number(userId),
+      panelId ? Number(panelId) : null,
+      String(panelUid || ''),
+      String(eventType || 'system'),
+      String(title),
+      String(body || ''),
+      String(tone || 'info'),
+      String(targetScreen || 'FD-15'),
+      JSON.stringify(meta || {}),
+      now
+    );
+  return Number(info.lastInsertRowid);
+}
+
+function createNotificationsForPanelMembers(panelId, payload) {
+  const memberIds = getPanelMemberUserIds(panelId);
+  for (const uid of memberIds) {
+    createUserNotification({ ...payload, userId: uid, panelId });
+  }
+  return memberIds.length;
+}
+
 // Enrich sensor rows with recalculated SYS-08 battery percentage, combined Panel-Sensor ID (e.g. ASPNL000000-S01), device type label & PKT time
 function enrichSensor(s, panelUidOverride = null) {
   if (!s) return null;
@@ -216,6 +310,8 @@ module.exports = {
   writeAuditLog,
   writeHistoryEvent,
   createAdminNotification,
+  createUserNotification,
+  createNotificationsForPanelMembers,
   enrichSensor,
   getUserRoleForPanel,
   getPanelMemberUserIds,

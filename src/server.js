@@ -13,8 +13,11 @@ const {
   writeAuditLog,
   writeHistoryEvent,
   createAdminNotification,
+  createUserNotification,
+  createNotificationsForPanelMembers,
   enrichSensor,
   getUserRoleForPanel,
+  getPanelMemberUserIds,
 } = require('./db');
 const {
   normalizeBatteryVoltage,
@@ -22,11 +25,19 @@ const {
   generate32BitLinkAddress,
   getNextAvailableHexAddress,
   formatPKT,
+  validateEmailAddress,
+  validateFullName,
+  validatePasswordRule,
+  normalizePakistaniPhone,
+  validatePakistaniPhone,
+  validateCleanLabel,
+  isRealExpoPushToken,
 } = require('./utils');
 const {
   sendOtpEmail,
   sendPanelActivityEmail,
   sendPanelInviteEmail,
+  sendOperatorWelcomeEmail,
   isGmailConfigured,
 } = require('./mailer');
 const { attachWebSocketBridge, formatHexPrefixed } = require('./wsBridge');
@@ -54,6 +65,8 @@ const pendingPanelCommands = new Map();
 const unlinkedPanelAnnouncedAt = new Map();
 // Suppress auto-detect banner briefly after user manually removes a panel
 const panelRemovedSuppressUntil = new Map();
+// Debounce duplicate SELF_TEST_RESULT events per panel+sensor (3s window)
+const lastSelfTestEventAt = new Map();
 // Boot timestamp so watchdog never emits false Offline during first 25s after server restart
 const SERVER_BOOT_MS = Date.now();
 
@@ -251,17 +264,21 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     const sensorCount = db.prepare('SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ?').get(p.id).cnt;
     const offlineSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND status = 'Offline'").get(p.id).cnt;
     const alarmSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND status = 'In Alarm'").get(p.id).cnt;
-    const myRole = getUserRoleForPanel(p.id, user.id) || (Number(p.user_id) === Number(user.id) ? 'primary' : 'secondary');
+    const myRole = getUserRoleForPanel(p.id, user.id) || (Number(p.user_id) === Number(user.id) ? 'primary' : 'guest');
+    const normRole = myRole === 'primary' ? 'primary' : 'guest';
     const primaryOwner = p.user_id ? db.prepare('SELECT id, full_name, email, primary_phone FROM users WHERE id = ?').get(p.user_id) : null;
     const memberCount = db.prepare('SELECT COUNT(*) AS cnt FROM panel_members WHERE panel_id = ?').get(p.id).cnt;
     const isOnline = wsBridge ? wsBridge.isPanelConnected(p.id) : p.status !== 'Offline';
-    const liveStatus = p.status === 'In Alarm' ? 'In Alarm' : isOnline ? 'Working' : 'Offline';
+    const unsilencedInc = db
+      .prepare("SELECT id FROM incidents WHERE panel_id = ? AND status != 'Closed' AND siren_silenced = 0 LIMIT 1")
+      .get(p.id);
+    const liveStatus = !isOnline ? 'Offline' : (p.status === 'In Alarm' && unsilencedInc) ? 'In Alarm' : 'Working';
 
     return {
       ...p,
       status: liveStatus,
       is_online: isOnline,
-      my_role: myRole,
+      my_role: normRole,
       primary_owner_id: p.user_id,
       primary_owner_name: primaryOwner ? primaryOwner.full_name : user.full_name,
       primary_owner_email: primaryOwner ? primaryOwner.email : user.email,
@@ -365,6 +382,25 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     last_active_pkt: formatPKT(d.last_active_at),
   }));
 
+  const userNotifications = db
+    .prepare('SELECT * FROM user_notifications WHERE user_id = ? ORDER BY id DESC LIMIT 60')
+    .all(user.id)
+    .map((n) => {
+      let meta = {};
+      try {
+        meta = JSON.parse(n.meta_json || '{}');
+      } catch {
+        meta = {};
+      }
+      return {
+        ...n,
+        is_read: Boolean(n.is_read),
+        meta,
+        created_pkt: formatPKT(n.created_at),
+      };
+    });
+  const unreadNotificationCount = userNotifications.filter((n) => !n.is_read).length;
+
   const unlinkedPanels = db
     .prepare('SELECT id, panel_uid, panel_name, main_address, status, wifi_ssid, last_seen_at FROM panels WHERE user_id IS NULL')
     .all()
@@ -403,6 +439,8 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     recentClearedIncident,
     history,
     devices,
+    notifications: userNotifications,
+    unreadNotificationCount,
     unlinkedPanels,
   };
 }
@@ -419,11 +457,37 @@ function getAdminBootstrap() {
         floor_name: fl ? fl.floor_name : 'Unassigned Floor',
       };
     });
-    const openInc = db.prepare("SELECT incident_code, status FROM incidents WHERE panel_id = ? AND status != 'Closed' LIMIT 1").get(p.id);
+    const openInc = db.prepare("SELECT incident_code, status, siren_silenced FROM incidents WHERE panel_id = ? AND status != 'Closed' ORDER BY id DESC LIMIT 1").get(p.id);
     const isOnline = wsBridge ? wsBridge.isPanelConnected(p.id) : p.status !== 'Offline';
-    const liveStatus = p.status === 'In Alarm' ? 'In Alarm' : isOnline ? 'Working' : 'Offline';
-    const pStreet = p.street_address || (owner ? owner.street_address : '');
+    const hasUnsilencedAlarm = Boolean(openInc && !openInc.siren_silenced);
+    const liveStatus = p.status === 'Deleted'
+      ? 'Deleted'
+      : !isOnline
+        ? 'Offline'
+        : (p.status === 'In Alarm' && hasUnsilencedAlarm)
+          ? 'In Alarm'
+          : 'Working';
+    const pStreet = p.manual_address
+      ? `${p.manual_address}${p.street_address ? ', ' + p.street_address : ''}`
+      : (p.street_address || (owner ? owner.street_address : ''));
     const pCity = p.city || (owner ? owner.city : 'Lahore');
+    const members = db
+      .prepare(`
+        SELECT pm.*, u.full_name AS registered_name, u.primary_phone AS registered_phone
+        FROM panel_members pm
+        LEFT JOIN users u ON u.id = pm.user_id OR LOWER(u.email) = LOWER(pm.member_email)
+        WHERE pm.panel_id = ?
+        ORDER BY CASE pm.access_role WHEN 'primary' THEN 1 ELSE 2 END, pm.id ASC
+      `)
+      .all(p.id)
+      .map((m) => ({
+        id: m.id,
+        user_id: m.user_id,
+        member_email: m.member_email,
+        member_name: m.registered_name || m.member_name || m.member_email,
+        member_phone: m.registered_phone || m.member_phone || '',
+        access_role: m.access_role === 'primary' ? 'primary' : 'guest',
+      }));
 
     return {
       ...p,
@@ -468,19 +532,53 @@ function getAdminBootstrap() {
         return mapped;
       })(),
       sensors,
+      members,
     };
   });
+
+  const deletedPanelRows = db.prepare('SELECT * FROM deleted_panels ORDER BY id DESC LIMIT 100').all().map((dp) => ({
+    id: `del-${dp.id}`,
+    panel_uid: dp.panel_uid,
+    panel_name: dp.panel_name || dp.panel_uid,
+    location_name: dp.panel_name || dp.panel_uid,
+    status: 'Deleted',
+    is_online: false,
+    customer_name: dp.owner_name || 'Former Owner',
+    customer_email: dp.owner_email || '—',
+    primary_phone: dp.owner_phone || '—',
+    city: dp.city || 'Lahore',
+    street_address: dp.street_address || '',
+    full_address: dp.street_address ? `${dp.street_address}, ${dp.city || 'Lahore'}` : (dp.city || 'Lahore'),
+    main_address: dp.main_address || '—',
+    floor_count: dp.floor_count || 0,
+    sensor_count: dp.sensor_count || 0,
+    deleted_by_name: dp.deleted_by_name || 'Primary Owner',
+    deleted_at: dp.deleted_at,
+    deleted_pkt: formatPKT(dp.deleted_at),
+    last_seen_pkt: formatPKT(dp.deleted_at),
+    floors: [],
+    sensors: [],
+    members: [],
+  }));
 
   const allIncidents = db.prepare('SELECT id FROM incidents ORDER BY id DESC').all().map((r) => getFullIncident(r.id));
   const activeIncidents = allIncidents.filter((inc) => inc.status !== 'Closed');
   const closedIncidents = allIncidents.filter((inc) => inc.status === 'Closed');
 
-  const customers = db.prepare("SELECT * FROM users WHERE role = 'user' ORDER BY id ASC").all().map((u) => {
-    const userPanels = allPanels.filter((p) => p.user_id === u.id);
+  const customers = db.prepare("SELECT * FROM users WHERE role = 'user' AND verified = 1 ORDER BY id ASC").all().map((u) => {
+    const cleanEmail = String(u.email || '').trim().toLowerCase();
+    const memberPanelIds = new Set(
+      db
+        .prepare('SELECT panel_id FROM panel_members WHERE user_id = ? OR LOWER(member_email) = ?')
+        .all(u.id, cleanEmail)
+        .map((r) => Number(r.panel_id))
+    );
+    const userPanels = allPanels.filter((p) => p.user_id === u.id || memberPanelIds.has(Number(p.id)));
+    const isGuestOnly = userPanels.length > 0 && !userPanels.some((p) => p.user_id === u.id);
     return {
       id: u.id,
       full_name: u.full_name,
-      email: u.email,
+      email: u.account_status === 'Deleted' && u.deleted_original_email ? u.deleted_original_email : u.email,
       location_name: u.location_name,
       street_address: u.street_address,
       unit_number: u.unit_number,
@@ -491,6 +589,7 @@ function getAdminBootstrap() {
       latitude: u.latitude,
       longitude: u.longitude,
       account_status: u.account_status,
+      member_type: isGuestOnly ? 'Guest Member' : 'Primary Owner',
       panel_count: userPanels.length,
       panels: userPanels,
       registered_pkt: formatPKT(u.created_at),
@@ -537,17 +636,26 @@ function getAdminBootstrap() {
     settings[r.setting_key] = r.setting_value;
   }
 
-  const recentActivity = db.prepare('SELECT * FROM history_events ORDER BY id DESC LIMIT 20').all().map((h) => ({
-    ...h,
-    created_pkt: formatPKT(h.created_at),
-  }));
+  const recentActivity = db
+    .prepare(
+      "SELECT * FROM history_events WHERE event_type IN ('fire_alarm', 'siren_silenced', 'panel_offline', 'panel_online', 'self_test', 'sensor_offline', 'sensor_online', 'account') ORDER BY id DESC LIMIT 10"
+    )
+    .all()
+    .map((h) => ({
+      ...h,
+      created_pkt: formatPKT(h.created_at),
+    }));
+
+  const activePanelsOnly = allPanels.filter((p) => p.status !== 'Deleted');
+  const inAlarmCount = activePanelsOnly.filter((p) => p.status === 'In Alarm').length;
 
   return {
     kpis: {
-      total_panels: allPanels.length,
-      online_panels: allPanels.filter((p) => p.status === 'Working').length,
+      total_panels: activePanelsOnly.length,
+      online_panels: activePanelsOnly.filter((p) => p.status === 'Working').length,
       offline_panels: offlinePanels.length,
-      in_alarm_panels: activeIncidents.length,
+      deleted_panels: deletedPanelRows.length,
+      in_alarm_panels: inAlarmCount,
       active_incidents: activeIncidents.length,
       incidents_today: allIncidents.length,
       closed_today: closedIncidents.length,
@@ -557,6 +665,7 @@ function getAdminBootstrap() {
     activeIncidents,
     allIncidents,
     panels: allPanels,
+    deletedPanels: deletedPanelRows,
     customers,
     offlinePanels,
     offlineSensors,
@@ -688,8 +797,37 @@ const server = http.createServer(async (req, res) => {
     // ========================================================================
     if (pathname === '/api/auth/login' && method === 'POST') {
       const { email = '', password = '', platform = 'mobile', deviceName = 'Mobile Device' } = await parseBody(req);
-      const cleanEmail = String(email).trim().toLowerCase();
-      const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      const rawIdentifier = String(email || '').trim();
+      const cleanEmail = rawIdentifier.toLowerCase();
+      if (!rawIdentifier || !password) {
+        return sendJson(res, 400, { error: 'Email/Phone and password are required.' });
+      }
+      if (rawIdentifier.includes('@') && /\s/.test(rawIdentifier)) {
+        return sendJson(res, 400, { error: 'Email address cannot contain spaces.' });
+      }
+
+      let user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      // Support Primary Phone Number login (UA-009)
+      if (!user && !rawIdentifier.includes('@')) {
+        const normPhone = normalizePakistaniPhone(rawIdentifier);
+        if (normPhone) {
+          const allCandidates = db.prepare("SELECT * FROM users WHERE account_status != 'Deleted'").all();
+          user = allCandidates.find((u) => normalizePakistaniPhone(u.primary_phone) === normPhone) || null;
+        }
+      }
+
+      // Check if an account with this email was previously deleted (Manual #8)
+      if (!user && rawIdentifier.includes('@')) {
+        const deletedMatch = db
+          .prepare("SELECT id FROM users WHERE account_status = 'Deleted' AND (LOWER(deleted_original_email) = ? OR LOWER(email) = ?)")
+          .get(cleanEmail, cleanEmail);
+        if (deletedMatch) {
+          return sendJson(res, 403, {
+            error: 'This account has been deleted. You can create a new account using this email.',
+            accountDeleted: true,
+          });
+        }
+      }
 
       if (!user) {
         return sendJson(res, 401, { error: 'Invalid email or password.' });
@@ -697,7 +835,7 @@ const server = http.createServer(async (req, res) => {
 
       if (user.account_status === 'Deleted') {
         return sendJson(res, 403, {
-          error: 'Account Deleted or Deactivated. This account is no longer active.',
+          error: 'This account has been deleted. You can create a new account using this email.',
           accountDeleted: true,
         });
       }
@@ -705,6 +843,11 @@ const server = http.createServer(async (req, res) => {
       // Role check for Admin Web vs Mobile
       if (platform === 'web' && user.role === 'user') {
         return sendJson(res, 403, { error: 'Access denied. Only authorised Admin/Operator staff may sign in to the Web Console.' });
+      }
+
+      // Block deactivated Admin/Operator staff from logging in (AD-005)
+      if (user.role !== 'user' && user.account_status !== 'Active') {
+        return sendJson(res, 403, { error: 'Your operator account has been deactivated by an Administrator.' });
       }
 
       if (user.failed_login_attempts >= 5) {
@@ -728,74 +871,40 @@ const server = http.createServer(async (req, res) => {
 
       db.prepare('UPDATE users SET failed_login_attempts = 0 WHERE id = ?').run(user.id);
 
+      // Strictly block unverified accounts from logging in without OTP verification (Manual #10)
       if (!user.verified) {
+        const targetEmail = String(user.email || '').trim().toLowerCase();
+        db.prepare("DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'signup'").run(targetEmail);
         const otpCode = generate6DigitOtp();
         db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
-          cleanEmail,
+          targetEmail,
           otpCode,
           'signup',
-          new Date(Date.now() + 10 * 60 * 1000).toISOString()
+          new Date(Date.now() + 60 * 1000).toISOString()
         );
-        await sendOtpEmail({
-          to: cleanEmail,
+        const mailRes = await sendOtpEmail({
+          to: targetEmail,
           code: otpCode,
           purpose: 'signup',
           fullName: user.full_name || '',
         });
-        return sendJson(res, 200, { requiresOtp: true, email: user.email, userId: user.id });
+        return sendJson(res, 200, {
+          ok: false,
+          requiresOtp: true,
+          email: user.email,
+          userId: user.id,
+          emailSent: mailRes.sent,
+          error: 'Please verify your 6-digit email OTP before logging in.',
+        });
       }
 
-      // Register device token on mobile (US-AUTH-04 / SYS-14)
-      // First mobile device on the account becomes 'primary'; additional mobile logins on the same account become 'guest' (Secondary Device)
-      let assignedDeviceRole = 'primary';
-      if (platform !== 'web') {
-        const existingPrimary = db
-          .prepare("SELECT id, device_name FROM user_devices WHERE user_id = ? AND access_role = 'primary' LIMIT 1")
-          .get(user.id);
-        const existingDev = db
-          .prepare('SELECT id, access_role FROM user_devices WHERE user_id = ? AND device_name = ?')
-          .get(user.id, deviceName);
-
-        if (existingDev) {
-          assignedDeviceRole = existingDev.access_role || 'primary';
-          db.prepare('UPDATE user_devices SET last_active_at = ? WHERE id = ?').run(new Date().toISOString(), existingDev.id);
-        } else {
-          assignedDeviceRole = existingPrimary ? 'guest' : 'primary';
-          db.prepare(`
-            INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, last_active_at)
-            VALUES (?, ?, ?, ?, 'React Native', ?, ?, 1, ?)
-          `).run(
-            user.id,
-            deviceName,
-            user.primary_phone || '',
-            assignedDeviceRole,
-            `ExponentPushToken[${Date.now()}]`,
-            assignedDeviceRole === 'primary' ? 1 : 0,
-            new Date().toISOString()
-          );
-
-          if (existingPrimary && user.email) {
-            sendPanelActivityEmail({
-              to: user.email,
-              primaryName: user.full_name || 'Homeowner',
-              panelUid: 'Account Login',
-              panelName: 'Alert Shepherd Account',
-              actorName: deviceName,
-              actorEmail: user.email,
-              actorRole: 'Secondary Device',
-              actionTitle: 'New Mobile Device Logged Into Your Account',
-              targetDetails: `Device "${deviceName}" signed in with your account credentials and was assigned Secondary/Guest device access.`,
-              timestampPkt: formatPKT(new Date().toISOString()),
-            }).catch(() => {});
-          }
-        }
-      }
+      const assignedDeviceRole = 'primary';
 
       writeAuditLog({
         actorName: `${user.full_name} (${user.role})`,
-        actorRole: user.role === 'user' ? 'Homeowner' : 'Admin',
+        actorRole: user.role === 'user' ? 'Homeowner' : user.role === 'operator' ? 'Operator' : 'Admin',
         actionType: platform === 'web' ? 'ADMIN_LOGIN' : 'USER_LOGIN',
-        details: `${user.full_name} logged in via ${platform.toUpperCase()} (${deviceName} • Role: ${assignedDeviceRole}).`,
+        details: `${user.full_name} logged in via ${platform.toUpperCase()} (${deviceName}).`,
       });
 
       broadcastUpdate('auth_login', { userId: user.id });
@@ -804,37 +913,56 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/auth/signup' && method === 'POST') {
       const { fullName, email, mobileNumber, secondaryPhone = '', password } = await parseBody(req);
-      const cleanEmail = String(email || '').trim().toLowerCase();
-      if (!fullName || !cleanEmail || !mobileNumber || !password) {
-        return sendJson(res, 400, { error: 'All fields are required.' });
+
+      const nameCheck = validateFullName(fullName, 20);
+      if (!nameCheck.ok) return sendJson(res, 400, { error: nameCheck.error });
+
+      const emailCheck = validateEmailAddress(email);
+      if (!emailCheck.ok) return sendJson(res, 400, { error: emailCheck.error });
+      const cleanEmail = emailCheck.value;
+
+      const passCheck = validatePasswordRule(password);
+      if (!passCheck.ok) return sendJson(res, 400, { error: passCheck.error });
+
+      const phone1Check = validatePakistaniPhone(mobileNumber, { required: true, label: 'Primary Phone Number' });
+      if (!phone1Check.ok) return sendJson(res, 400, { error: phone1Check.error });
+
+      const phone2Check = validatePakistaniPhone(secondaryPhone, { required: false, label: 'Secondary Phone Number' });
+      if (!phone2Check.ok) return sendJson(res, 400, { error: phone2Check.error });
+      if (phone2Check.value && phone2Check.value === phone1Check.value) {
+        return sendJson(res, 400, { error: 'Secondary Phone Number cannot be the same as Primary Phone Number.' });
       }
-      const existing = db.prepare('SELECT id, verified FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+
+      // Check existing active/unverified users (deleted users have archived emails so re-registration works cleanly!)
+      const existing = db
+        .prepare("SELECT id, verified, account_status FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'")
+        .get(cleanEmail);
       if (existing && existing.verified) {
         return sendJson(res, 409, { error: 'This email is already registered. Please log in instead.' });
       }
 
       const now = new Date().toISOString();
       if (existing && !existing.verified) {
-        // Account was created earlier but not yet verified -> update details, resend fresh 6-digit OTP, and open OTP screen!
         db.prepare(`
           UPDATE users
           SET full_name = ?, password_hash = ?, primary_phone = ?, secondary_phone = ?, updated_at = ?
           WHERE id = ?
-        `).run(fullName.trim(), password, mobileNumber.trim(), String(secondaryPhone || '').trim(), now, existing.id);
+        `).run(nameCheck.value, passCheck.value, phone1Check.value, phone2Check.value, now, existing.id);
 
+        db.prepare("DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'signup'").run(cleanEmail);
         const otpCode = generate6DigitOtp();
         db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
           cleanEmail,
           otpCode,
           'signup',
-          new Date(Date.now() + 10 * 60 * 1000).toISOString()
+          new Date(Date.now() + 60 * 1000).toISOString()
         );
 
         const mailResult = await sendOtpEmail({
           to: cleanEmail,
           code: otpCode,
           purpose: 'signup',
-          fullName: fullName.trim(),
+          fullName: nameCheck.value,
         });
 
         return sendJson(res, 200, {
@@ -842,56 +970,39 @@ const server = http.createServer(async (req, res) => {
           userId: existing.id,
           email: cleanEmail,
           emailSent: mailResult.sent,
+          emailError: mailResult.sent ? null : mailResult.reason,
           resentUnverified: true,
         });
       }
+
       const result = db.prepare(`
         INSERT INTO users (full_name, email, password_hash, role, primary_phone, secondary_phone, account_status, verified, created_at, updated_at)
         VALUES (?, ?, ?, 'user', ?, ?, 'Inactive', 0, ?, ?)
-      `).run(fullName.trim(), cleanEmail, password, mobileNumber.trim(), String(secondaryPhone || '').trim(), now, now);
+      `).run(nameCheck.value, cleanEmail, passCheck.value, phone1Check.value, phone2Check.value, now, now);
 
       const newUserId = Number(result.lastInsertRowid);
 
-      // Register real Primary (Admin) phone and optional Secondary (Guest) phone in user_devices (FD-37)
-      db.prepare(`
-        INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, last_active_at)
-        VALUES (?, ?, ?, 'primary', 'Mobile App', ?, 1, 1, ?)
-      `).run(newUserId, `${fullName.trim()} (This Phone • Admin)`, mobileNumber.trim(), `ExponentPushToken[pri-${newUserId}]`, now);
-
-      if (secondaryPhone && String(secondaryPhone).trim()) {
-        db.prepare(`
-          INSERT INTO user_devices (user_id, device_name, phone_number, access_role, platform, push_token, is_current, biometric_enabled, last_active_at)
-          VALUES (?, ?, ?, 'guest', 'Mobile App', ?, 0, 0, ?)
-        `).run(newUserId, 'Secondary Family Phone', String(secondaryPhone).trim(), `ExponentPushToken[sec-${newUserId}]`, now);
-      }
-
+      db.prepare("DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'signup'").run(cleanEmail);
       const otpCode = generate6DigitOtp();
       db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
         cleanEmail,
         otpCode,
         'signup',
-        new Date(Date.now() + 10 * 60 * 1000).toISOString()
+        new Date(Date.now() + 60 * 1000).toISOString()
       );
 
       const mailResult = await sendOtpEmail({
         to: cleanEmail,
         code: otpCode,
         purpose: 'signup',
-        fullName: fullName.trim(),
-      });
-
-      writeHistoryEvent({
-        userId: result.lastInsertRowid,
-        eventType: 'account',
-        title: `New Homeowner Account Created (${fullName.trim()})`,
-        locationText: cleanEmail,
+        fullName: nameCheck.value,
       });
 
       writeAuditLog({
-        actorName: fullName.trim(),
+        actorName: nameCheck.value,
         actorRole: 'Homeowner',
-        actionType: 'USER_SIGNUP',
-        details: `Homeowner account created for ${cleanEmail}. Verification OTP ${mailResult.sent ? 'sent via Gmail' : 'logged (Gmail SMTP not configured)'}.`,
+        actionType: 'USER_SIGNUP_PENDING_OTP',
+        details: `Pending signup initiated for ${cleanEmail}. Verification OTP ${mailResult.sent ? 'sent via Gmail' : 'failed: ' + (mailResult.reason || 'SMTP error')}.`,
       });
 
       return sendJson(res, 201, {
@@ -905,28 +1016,42 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/auth/resend-otp' && method === 'POST') {
       const { email, purpose = 'signup' } = await parseBody(req);
-      const cleanEmail = String(email || '').trim().toLowerCase();
-      if (!cleanEmail || !cleanEmail.includes('@')) {
-        return sendJson(res, 400, { error: 'Valid email address is required.' });
+      const emailCheck = validateEmailAddress(email);
+      if (!emailCheck.ok) {
+        return sendJson(res, 400, { error: emailCheck.error });
       }
-      const user = db.prepare('SELECT full_name FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      const cleanEmail = emailCheck.value;
+      const normPurpose = purpose === 'reset' ? 'reset' : 'signup';
+      const user = db.prepare("SELECT full_name FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
+      if (!user) {
+        return sendJson(res, 404, { error: 'No active account found with this email address.' });
+      }
+      // Invalidate all previous OTP codes for this email & purpose so old codes NEVER work (UA-031)
+      db.prepare('DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = ?').run(cleanEmail, normPurpose);
       const otpCode = generate6DigitOtp();
       db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
         cleanEmail,
         otpCode,
-        purpose === 'reset' ? 'reset' : 'signup',
-        new Date(Date.now() + 10 * 60 * 1000).toISOString()
+        normPurpose,
+        new Date(Date.now() + 60 * 1000).toISOString()
       );
       const mailResult = await sendOtpEmail({
         to: cleanEmail,
         code: otpCode,
-        purpose: purpose === 'reset' ? 'reset' : 'signup',
-        fullName: user ? user.full_name : '',
+        purpose: normPurpose,
+        fullName: user.full_name || '',
       });
+      if (!mailResult.sent) {
+        return sendJson(res, 502, {
+          ok: false,
+          emailSent: false,
+          error: `Could not deliver OTP email right now (${mailResult.reason || 'SMTP error'}). Please try again.`,
+        });
+      }
       return sendJson(res, 200, {
         ok: true,
-        emailSent: mailResult.sent,
-        emailError: mailResult.sent ? null : mailResult.reason,
+        emailSent: true,
+        emailError: null,
       });
     }
 
@@ -934,25 +1059,43 @@ const server = http.createServer(async (req, res) => {
       const { email, code } = await parseBody(req);
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanCode = String(code || '').trim();
-      if (!cleanCode || cleanCode.length !== 6) {
-        return sendJson(res, 400, { error: 'Please enter a valid 6-digit verification code.' });
+      if (!cleanCode || !/^\d{6}$/.test(cleanCode)) {
+        return sendJson(res, 400, { error: 'Please enter a valid 6-digit numeric verification code.' });
       }
       const latestOtp = db
         .prepare("SELECT * FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'signup' ORDER BY id DESC LIMIT 1")
         .get(cleanEmail);
 
       if (!latestOtp || latestOtp.code !== cleanCode) {
-        return sendJson(res, 400, { error: 'Invalid verification code. Please check your Gmail and try again.' });
+        return sendJson(res, 400, { error: 'Invalid verification code. Please check your email and try again.' });
       }
       if (new Date(latestOtp.expires_at).getTime() < Date.now()) {
-        return sendJson(res, 400, { error: 'Verification code has expired. Tap Resend Code to get a new one.' });
+        return sendJson(res, 400, { error: 'Verification code has expired (60s limit). Tap Resend Code to get a new one.' });
       }
 
-      db.prepare("UPDATE users SET verified = 1, account_status = 'Active', updated_at = ? WHERE LOWER(email) = ?").run(
-        new Date().toISOString(),
+      // Consume OTP immediately so it can never be reused
+      db.prepare("DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'signup'").run(cleanEmail);
+
+      const now = new Date().toISOString();
+      db.prepare("UPDATE users SET verified = 1, account_status = 'Active', updated_at = ? WHERE LOWER(email) = ? AND account_status != 'Deleted'").run(
+        now,
         cleanEmail
       );
-      const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      const user = db.prepare("SELECT * FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
+      if (user) {
+        writeHistoryEvent({
+          userId: user.id,
+          eventType: 'account',
+          title: `Account Verified & Activated (${user.full_name})`,
+          locationText: cleanEmail,
+        });
+        writeAuditLog({
+          actorName: user.full_name,
+          actorRole: 'Homeowner',
+          actionType: 'USER_VERIFIED',
+          details: `Homeowner account ${cleanEmail} verified via 6-digit OTP and activated.`,
+        });
+      }
       broadcastUpdate('user_verified', { userId: user ? user.id : null });
       return sendJson(res, 200, {
         ok: true,
@@ -962,57 +1105,110 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/auth/forgot-password' && method === 'POST') {
-      const { email } = await parseBody(req);
-      const cleanEmail = String(email || '').trim().toLowerCase();
-      const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(cleanEmail);
-      let emailSent = false;
-      let emailError = null;
-      if (user) {
-        const otpCode = generate6DigitOtp();
-        db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
-          cleanEmail,
-          otpCode,
-          'reset',
-          new Date(Date.now() + 10 * 60 * 1000).toISOString()
-        );
-        const mailResult = await sendOtpEmail({
-          to: cleanEmail,
-          code: otpCode,
-          purpose: 'reset',
-          fullName: user.full_name,
+      const { email, platform = 'mobile' } = await parseBody(req);
+      const emailCheck = validateEmailAddress(email);
+      if (!emailCheck.ok) {
+        return sendJson(res, 400, { error: emailCheck.error });
+      }
+      const cleanEmail = emailCheck.value;
+      const user = db.prepare("SELECT * FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
+      if (!user) {
+        return sendJson(res, 404, { error: 'No registered account found with this email address.' });
+      }
+      if (platform === 'web' && user.role === 'user') {
+        return sendJson(res, 403, { error: 'This email does not belong to an Admin or Operator account.' });
+      }
+      if (!user.verified) {
+        return sendJson(res, 400, { error: 'This account has not completed email verification yet.' });
+      }
+
+      db.prepare("DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'reset'").run(cleanEmail);
+      const otpCode = generate6DigitOtp();
+      db.prepare('INSERT INTO otp_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)').run(
+        cleanEmail,
+        otpCode,
+        'reset',
+        new Date(Date.now() + 60 * 1000).toISOString()
+      );
+      const mailResult = await sendOtpEmail({
+        to: cleanEmail,
+        code: otpCode,
+        purpose: 'reset',
+        fullName: user.full_name,
+      });
+      if (!mailResult.sent) {
+        return sendJson(res, 502, {
+          ok: false,
+          emailSent: false,
+          error: `Could not send password reset email (${mailResult.reason || 'SMTP error'}).`,
         });
-        emailSent = mailResult.sent;
-        emailError = mailResult.sent ? null : mailResult.reason;
       }
       return sendJson(res, 200, {
         ok: true,
-        emailSent,
-        emailError,
-        message: `If an account exists for ${cleanEmail || 'that address'}, a 6-digit reset code has been sent.`,
+        emailSent: true,
+        emailError: null,
+        message: `A 6-digit reset code has been sent to ${cleanEmail} (valid for 60 seconds).`,
       });
+    }
+
+    if (pathname === '/api/auth/verify-reset-otp' && method === 'POST') {
+      const { email, code } = await parseBody(req);
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanCode = String(code || '').trim();
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return sendJson(res, 400, { error: 'Please enter a valid 6-digit numeric reset code.' });
+      }
+      const latestOtp = db
+        .prepare("SELECT * FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'reset' ORDER BY id DESC LIMIT 1")
+        .get(cleanEmail);
+      if (!latestOtp || latestOtp.code !== cleanCode) {
+        return sendJson(res, 400, { error: 'Invalid reset code. Please check your email and try again.' });
+      }
+      if (new Date(latestOtp.expires_at).getTime() < Date.now()) {
+        return sendJson(res, 400, { error: 'Reset code has expired (60s limit). Tap Resend Code to get a new one.' });
+      }
+      return sendJson(res, 200, { ok: true });
     }
 
     if (pathname === '/api/auth/reset-password' && method === 'POST') {
       const { email, code, newPassword } = await parseBody(req);
-      if (!newPassword || newPassword.length < 8) {
-        return sendJson(res, 400, { error: 'Password must be at least 8 characters with letters and numbers.' });
+      const emailCheck = validateEmailAddress(email);
+      if (!emailCheck.ok) return sendJson(res, 400, { error: emailCheck.error });
+      const cleanEmail = emailCheck.value;
+
+      const passCheck = validatePasswordRule(newPassword);
+      if (!passCheck.ok) return sendJson(res, 400, { error: passCheck.error });
+
+      const user = db.prepare("SELECT * FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
+      if (!user) return sendJson(res, 404, { error: 'Account not found.' });
+
+      if (user.password_hash === passCheck.value) {
+        return sendJson(res, 400, { error: 'New password cannot be the same as your previous password.' });
       }
-      const cleanEmail = String(email || '').trim().toLowerCase();
-      if (code) {
-        const latestOtp = db
-          .prepare("SELECT * FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'reset' ORDER BY id DESC LIMIT 1")
-          .get(cleanEmail);
-        if (!latestOtp || latestOtp.code !== String(code).trim()) {
-          return sendJson(res, 400, { error: 'Invalid reset code. Please check your Gmail and try again.' });
-        }
-        if (new Date(latestOtp.expires_at).getTime() < Date.now()) {
-          return sendJson(res, 400, { error: 'Reset code has expired. Request a new code.' });
-        }
+
+      const cleanCode = String(code || '').trim();
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return sendJson(res, 400, { error: 'Valid 6-digit reset code is required.' });
       }
-      db.prepare('UPDATE users SET password_hash = ?, failed_login_attempts = 0 WHERE LOWER(email) = ?').run(newPassword, cleanEmail);
+      const latestOtp = db
+        .prepare("SELECT * FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'reset' ORDER BY id DESC LIMIT 1")
+        .get(cleanEmail);
+      if (!latestOtp || latestOtp.code !== cleanCode) {
+        return sendJson(res, 400, { error: 'Invalid reset code. Please check your email and try again.' });
+      }
+      if (new Date(latestOtp.expires_at).getTime() < Date.now()) {
+        return sendJson(res, 400, { error: 'Reset code has expired (60s limit). Request a new code.' });
+      }
+
+      db.prepare("DELETE FROM otp_codes WHERE LOWER(email) = ? AND purpose = 'reset'").run(cleanEmail);
+      db.prepare('UPDATE users SET password_hash = ?, failed_login_attempts = 0, updated_at = ? WHERE id = ?').run(
+        passCheck.value,
+        new Date().toISOString(),
+        user.id
+      );
       writeAuditLog({
-        actorName: cleanEmail || 'User',
-        actorRole: 'User',
+        actorName: user.full_name || cleanEmail,
+        actorRole: user.role === 'user' ? 'Homeowner' : 'Admin',
         actionType: 'PASSWORD_RESET_COMPLETED',
         details: `Password reset completed for ${cleanEmail}; previous sessions invalidated.`,
       });
@@ -1026,10 +1222,16 @@ const server = http.createServer(async (req, res) => {
       if (user.password_hash !== currentPassword) {
         return sendJson(res, 400, { error: 'Current password is incorrect.' });
       }
-      if (currentPassword === newPassword) {
+      const passCheck = validatePasswordRule(newPassword);
+      if (!passCheck.ok) return sendJson(res, 400, { error: passCheck.error });
+      if (currentPassword === passCheck.value) {
         return sendJson(res, 400, { error: 'New password cannot be the same as your current password.' });
       }
-      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newPassword, user.id);
+      db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+        passCheck.value,
+        new Date().toISOString(),
+        user.id
+      );
       writeAuditLog({
         actorName: user.full_name,
         actorRole: user.role === 'user' ? 'Homeowner' : 'Admin',
@@ -1040,7 +1242,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ========================================================================
-    // HOMEOWNER PROFILE, PUSH TOKEN, PANELS, FLOORS, SENSORS & SELF-TEST
+    // HOMEOWNER PROFILE, PUSH TOKEN, NOTIFICATIONS, PANELS, FLOORS, SENSORS
     // ========================================================================
     if (pathname === '/api/user/push-token' && method === 'POST') {
       const body = await parseBody(req);
@@ -1048,10 +1250,13 @@ const server = http.createServer(async (req, res) => {
       const pushToken = String(body.pushToken || '').trim();
       const platform = String(body.platform || 'Android').trim();
       const deviceName = String(body.deviceName || `${platform} Phone`).trim();
-      if (!userId || !pushToken) {
-        return sendJson(res, 400, { error: 'userId and pushToken are required' });
+      if (!userId || !isRealExpoPushToken(pushToken)) {
+        return sendJson(res, 400, { error: 'Valid userId and real Expo pushToken are required' });
       }
       const now = new Date().toISOString();
+      // CRITICAL (UA-081 / BH-016): Detach this physical device's FCM token from ANY other account first!
+      db.prepare('DELETE FROM user_devices WHERE push_token = ? AND user_id != ?').run(pushToken, userId);
+
       const existing = db
         .prepare('SELECT id FROM user_devices WHERE user_id = ? AND push_token = ?')
         .get(userId, pushToken);
@@ -1064,8 +1269,54 @@ const server = http.createServer(async (req, res) => {
           VALUES (?, ?, ?, 'primary', ?, ?, 1, 1, 1, 1, ?)
         `).run(userId, deviceName, userRow?.primary_phone || '', platform, pushToken, now);
       }
-      console.log(`[${formatPKT(now)}] 🔔 PUSH_TOKEN_SAVED | User #${userId} (${platform}) registered for background alerts`);
+      console.log(`[${formatPKT(now)}] 🔔 PUSH_TOKEN_SAVED | User #${userId} (${platform}) registered (detached from any prior accounts)`);
       return sendJson(res, 200, { ok: true });
+    }
+
+    // Detach push token on Logout (UA-101 / BH-017)
+    if (pathname === '/api/user/push-token/remove' && method === 'POST') {
+      const body = await parseBody(req);
+      const userId = Number(body.userId || 0);
+      const pushToken = String(body.pushToken || '').trim();
+      if (pushToken) {
+        db.prepare('DELETE FROM user_devices WHERE push_token = ?').run(pushToken);
+      } else if (userId) {
+        db.prepare('DELETE FROM user_devices WHERE user_id = ?').run(userId);
+      }
+      console.log(`[${formatPKT(new Date().toISOString())}] 🔕 PUSH_TOKEN_REMOVED | User #${userId || '—'} logged out`);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Per-User Notifications Read / Mark-All-Read / Delete (UA-090..095 / Manual #4)
+    if (pathname.match(/^\/api\/notifications\/\d+\/read$/) && method === 'PUT') {
+      const notifId = Number(pathname.split('/')[3]);
+      const { userId } = await parseBody(req);
+      const row = db.prepare('SELECT * FROM user_notifications WHERE id = ?').get(notifId);
+      if (!row) return sendJson(res, 404, { error: 'Notification not found' });
+      if (userId && Number(row.user_id) !== Number(userId)) {
+        return sendJson(res, 403, { error: 'Forbidden' });
+      }
+      db.prepare('UPDATE user_notifications SET is_read = 1 WHERE id = ?').run(notifId);
+      return sendJson(res, 200, getHomeownerBootstrap(Number(row.user_id)));
+    }
+
+    if (pathname === '/api/notifications/mark-all-read' && method === 'POST') {
+      const { userId } = await parseBody(req);
+      if (!userId) return sendJson(res, 400, { error: 'userId is required' });
+      db.prepare('UPDATE user_notifications SET is_read = 1 WHERE user_id = ?').run(Number(userId));
+      return sendJson(res, 200, getHomeownerBootstrap(Number(userId)));
+    }
+
+    if (pathname.match(/^\/api\/notifications\/\d+$/) && method === 'DELETE') {
+      const notifId = Number(pathname.split('/')[3]);
+      const { userId } = await parseBody(req);
+      const row = db.prepare('SELECT * FROM user_notifications WHERE id = ?').get(notifId);
+      if (!row) return sendJson(res, 404, { error: 'Notification not found' });
+      if (userId && Number(row.user_id) !== Number(userId)) {
+        return sendJson(res, 403, { error: 'Forbidden' });
+      }
+      db.prepare('DELETE FROM user_notifications WHERE id = ?').run(notifId);
+      return sendJson(res, 200, getHomeownerBootstrap(Number(row.user_id)));
     }
 
     if (pathname === '/api/user/profile' && method === 'PUT') {
@@ -1074,40 +1325,72 @@ const server = http.createServer(async (req, res) => {
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
       if (!user) return sendJson(res, 404, { error: 'User not found' });
 
+      let nextName = user.full_name;
+      if (body.full_name !== undefined) {
+        const nc = validateFullName(body.full_name, 20);
+        if (!nc.ok) return sendJson(res, 400, { error: nc.error });
+        nextName = nc.value;
+      }
+      let nextPhone1 = user.primary_phone;
+      if (body.primary_phone !== undefined) {
+        const p1 = validatePakistaniPhone(body.primary_phone, { required: true, label: 'Primary Phone Number' });
+        if (!p1.ok) return sendJson(res, 400, { error: p1.error });
+        nextPhone1 = p1.value;
+      }
+      let nextPhone2 = user.secondary_phone;
+      if (body.secondary_phone !== undefined) {
+        const p2 = validatePakistaniPhone(body.secondary_phone, { required: false, label: 'Secondary Phone Number' });
+        if (!p2.ok) return sendJson(res, 400, { error: p2.error });
+        if (p2.value && p2.value === nextPhone1) {
+          return sendJson(res, 400, { error: 'Secondary Phone Number cannot be the same as Primary Phone Number.' });
+        }
+        nextPhone2 = p2.value;
+      }
+
+      const now = new Date().toISOString();
       db.prepare(`
         UPDATE users
-        SET full_name = COALESCE(?, full_name),
+        SET full_name = ?,
             location_name = COALESCE(?, location_name),
             street_address = COALESCE(?, street_address),
             unit_number = COALESCE(?, unit_number),
             city = COALESCE(?, city),
             postal_code = COALESCE(?, postal_code),
-            primary_phone = COALESCE(?, primary_phone),
-            secondary_phone = COALESCE(?, secondary_phone),
+            primary_phone = ?,
+            secondary_phone = ?,
             latitude = COALESCE(?, latitude),
             longitude = COALESCE(?, longitude),
             updated_at = ?
         WHERE id = ?
       `).run(
-        body.full_name ?? null,
+        nextName,
         body.location_name ?? null,
         body.street_address ?? null,
         body.unit_number ?? null,
         body.city ?? null,
         body.postal_code ?? null,
-        body.primary_phone ?? null,
-        body.secondary_phone ?? null,
+        nextPhone1,
+        nextPhone2,
         body.latitude ?? null,
         body.longitude ?? null,
-        new Date().toISOString(),
+        now,
         userId
       );
 
+      // Keep panel_members synced with updated name/phone
+      db.prepare('UPDATE panel_members SET member_name = ?, member_phone = ? WHERE user_id = ?').run(nextName, nextPhone1, userId);
+
       writeAuditLog({
-        actorName: user.full_name,
+        actorName: nextName,
         actorRole: 'Homeowner',
         actionType: 'PROFILE_UPDATED',
-        details: `Homeowner updated emergency profile & coordinates (${body.location_name || user.location_name}, ${body.city || user.city}). Read-only Admin view synced.`,
+        details: `${nextName} updated profile details (${body.city || user.city || 'Lahore'}).`,
+      });
+      createAdminNotification({
+        category: 'system',
+        title: `Profile Updated — ${nextName}`,
+        body: `Customer ${nextName} (${user.email}) updated their profile details.`,
+        targetScreen: 'W-14',
       });
 
       broadcastUpdate('profile_updated', { userId });
@@ -1186,6 +1469,7 @@ const server = http.createServer(async (req, res) => {
         panelUid,
         panelName,
         streetAddress = '',
+        manualAddress = '',
         city = 'Lahore',
         latitude = 31.4697,
         longitude = 74.4111,
@@ -1222,15 +1506,45 @@ const server = http.createServer(async (req, res) => {
       const linkAddress32Bit = panel.main_address || generate32BitLinkAddress();
       const now = new Date().toISOString();
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(userId));
-      const finalName = (panelName && panelName.trim()) || (user && user.location_name) || 'My Home';
-      const finalStreet = (streetAddress && streetAddress.trim()) || (user && user.street_address) || '';
-      const finalCity = (city && city.trim()) || (user && user.city) || 'Lahore';
+      const pNameCheck = validateCleanLabel(panelName || (user && user.location_name) || 'My Home', {
+        label: 'Panel Name',
+        minLen: 2,
+        maxLen: 30,
+        required: true,
+      });
+      if (!pNameCheck.ok) return sendJson(res, 400, { error: pNameCheck.error });
+      const pStreetCheck = validateCleanLabel(streetAddress || (user && user.street_address) || '', {
+        label: 'Street Address',
+        minLen: 2,
+        maxLen: 120,
+        required: false,
+      });
+      if (!pStreetCheck.ok) return sendJson(res, 400, { error: pStreetCheck.error });
+      const pManualCheck = validateCleanLabel(manualAddress || '', {
+        label: 'Manual Address',
+        minLen: 2,
+        maxLen: 120,
+        required: false,
+      });
+      if (!pManualCheck.ok) return sendJson(res, 400, { error: pManualCheck.error });
+      const pCityCheck = validateCleanLabel(city || (user && user.city) || 'Lahore', {
+        label: 'City',
+        minLen: 2,
+        maxLen: 40,
+        required: true,
+      });
+      if (!pCityCheck.ok) return sendJson(res, 400, { error: pCityCheck.error });
+
+      const finalName = pNameCheck.value;
+      const finalStreet = pStreetCheck.value;
+      const finalManual = pManualCheck.value;
+      const finalCity = pCityCheck.value;
 
       db.prepare(`
         UPDATE panels
-        SET user_id = ?, panel_name = ?, street_address = ?, city = ?, latitude = ?, longitude = ?, link_address_32bit = ?, status = 'Working', last_seen_at = ?
+        SET user_id = ?, panel_name = ?, street_address = ?, manual_address = ?, city = ?, latitude = ?, longitude = ?, link_address_32bit = ?, status = 'Working', last_seen_at = ?
         WHERE id = ?
-      `).run(Number(userId), finalName, finalStreet, finalCity, Number(latitude), Number(longitude), linkAddress32Bit, now, panel.id);
+      `).run(Number(userId), finalName, finalStreet, finalManual, finalCity, Number(latitude), Number(longitude), linkAddress32Bit, now, panel.id);
       panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panel.id);
 
       // Register the linking user as the Primary Owner of this panel in panel_members
@@ -1301,6 +1615,13 @@ const server = http.createServer(async (req, res) => {
         panelUid: cleanUid,
         details: `Linked panel ${cleanUid} (${finalName}, ${finalCity}) with 32-bit link address ${linkAddress32Bit}.`,
       });
+      createAdminNotification({
+        category: 'system',
+        title: `New Panel Linked — ${finalName} (${cleanUid})`,
+        body: `${user ? user.full_name : 'Homeowner'} linked panel ${cleanUid} in ${finalCity}.`,
+        panelId: panel.id,
+        targetScreen: 'W-13',
+      });
 
       broadcastUpdate('panel_linked', { panelId: panel.id });
       return sendJson(res, 200, {
@@ -1311,38 +1632,78 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Factory Reset Panel (FD-18 / US-18)
+    // Factory Reset Panel (FD-18 / US-18 / Manual #6 & #12)
     if (pathname.match(/^\/api\/panels\/\d+\/factory-reset$/) && method === 'POST') {
       const panelId = Number(pathname.split('/')[3]);
       const { userId = 2 } = await parseBody(req);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
 
+      const callerRole = getUserRoleForPanel(panelId, userId);
+      if (callerRole !== 'primary' && Number(panel.user_id) !== Number(userId)) {
+        return sendJson(res, 403, { error: 'Only the Primary Owner can factory reset this panel.' });
+      }
+
+      const actorUser = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(userId));
+      const actorName = actorUser ? actorUser.full_name : 'Primary Owner';
+      const oldName = panel.panel_name;
+
+      // Reset all sensors, floors, and panel name/address data cleanly
       db.prepare('DELETE FROM sensors WHERE panel_id = ?').run(panelId);
       db.prepare('DELETE FROM floors WHERE panel_id = ?').run(panelId);
+      db.prepare(
+        "UPDATE panels SET panel_name = ?, street_address = '', manual_address = '', status = CASE WHEN status = 'In Alarm' THEN 'Working' ELSE status END WHERE id = ?"
+      ).run(`Alert Shepherd (${panel.panel_uid})`, panelId);
+
+      // Queue hardware FACTORY_RESET_PANEL so ESP32 clears its NVM paired sensor allowlist & unpairs all RF sensors (Manual #12)
+      pendingPanelCommands.set(panel.id, 'FACTORY_RESET_PANEL');
+      if (wsBridge) {
+        wsBridge.sendCommandToPanel(panel.id, {
+          cmd: 'FACTORY_RESET_PANEL',
+          panel_id: panel.panel_uid,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+      }
 
       writeHistoryEvent({
         panelId: panel.id,
         userId: Number(userId),
         eventType: 'account',
-        title: `Panel Factory Reset (${panel.panel_name})`,
-        locationText: `${panel.panel_name} • All paired devices cleared`,
-        outcomeText: 'Reset',
+        title: `Panel Factory Reset (${oldName})`,
+        locationText: `${panel.panel_uid} • All paired devices, floors & panel details reset`,
+        outcomeText: 'Factory Reset',
       });
 
       writeAuditLog({
-        actorName: 'Homeowner',
+        actorName,
         actorRole: 'Homeowner',
         actionType: 'PANEL_FACTORY_RESET',
         panelUid: panel.panel_uid,
-        details: `Factory reset executed on panel ${panel.panel_uid} (${panel.panel_name}); all paired devices cleared.`,
+        details: `${actorName} executed Factory Reset on ${panel.panel_uid} (${oldName}); sensors, floors, panel details & hardware RF pairings cleared.`,
+      });
+
+      createAdminNotification({
+        category: 'system',
+        title: `Panel Factory Reset — ${oldName} (${panel.panel_uid})`,
+        body: `${actorName} reset all sensors, floors, and hardware pairings on ${panel.panel_uid}.`,
+        panelId: panel.id,
+        targetScreen: 'W-13',
+      });
+      createNotificationsForPanelMembers(panel.id, {
+        panelUid: panel.panel_uid,
+        eventType: 'account',
+        title: `Panel Factory Reset — ${oldName}`,
+        body: `${actorName} reset all sensors, floors, and panel data on ${panel.panel_uid}.`,
+        tone: 'warning',
+        targetScreen: 'FD-15',
+        meta: { panelId: panel.id, panelUid: panel.panel_uid },
       });
 
       notifyPanelPrimaryOwner({
         panelId: panel.id,
         actorUserId: Number(userId),
         actionTitle: 'Panel Factory Reset Executed',
-        targetDetails: `All paired sensors & floors on ${panel.panel_name} (${panel.panel_uid}) were reset`,
+        targetDetails: `All paired sensors, floors & panel data on ${oldName} (${panel.panel_uid}) were reset`,
       });
 
       broadcastUpdate('panel_factory_reset', { panelId });
@@ -1357,22 +1718,34 @@ const server = http.createServer(async (req, res) => {
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
 
       if (method === 'PUT' && parts.length === 3) {
-        const { panelName, streetAddress, city, latitude, longitude, userId = 2 } = await parseBody(req);
-        if (!panelName || !panelName.trim()) {
-          return sendJson(res, 400, { error: 'Panel name cannot be empty.' });
+        const { panelName, streetAddress, manualAddress, city, latitude, longitude, userId = 2 } = await parseBody(req);
+        const callerRole = getUserRoleForPanel(panelId, userId);
+        if (callerRole !== 'primary' && Number(panel.user_id) !== Number(userId)) {
+          return sendJson(res, 403, { error: 'Only the Primary Owner can update panel settings.' });
         }
+        const nameCheck = validateCleanLabel(panelName, { label: 'Panel Name', minLen: 2, maxLen: 30, required: true });
+        if (!nameCheck.ok) return sendJson(res, 400, { error: nameCheck.error });
+        const streetCheck = validateCleanLabel(streetAddress ?? '', { label: 'Street Address', minLen: 2, maxLen: 120, required: false });
+        if (!streetCheck.ok) return sendJson(res, 400, { error: streetCheck.error });
+        const manualCheck = validateCleanLabel(manualAddress ?? '', { label: 'Manual Address', minLen: 2, maxLen: 120, required: false });
+        if (!manualCheck.ok) return sendJson(res, 400, { error: manualCheck.error });
+        const cityCheck = validateCleanLabel(city || panel.city || 'Lahore', { label: 'City', minLen: 2, maxLen: 40, required: true });
+        if (!cityCheck.ok) return sendJson(res, 400, { error: cityCheck.error });
+
         db.prepare(`
           UPDATE panels
           SET panel_name = ?,
-              street_address = COALESCE(?, street_address),
-              city = COALESCE(?, city),
+              street_address = ?,
+              manual_address = ?,
+              city = ?,
               latitude = COALESCE(?, latitude),
               longitude = COALESCE(?, longitude)
           WHERE id = ?
         `).run(
-          panelName.trim(),
-          streetAddress ? streetAddress.trim() : null,
-          city ? city.trim() : null,
+          nameCheck.value,
+          streetAddress !== undefined ? streetCheck.value : panel.street_address,
+          manualAddress !== undefined ? manualCheck.value : (panel.manual_address || ''),
+          cityCheck.value,
           latitude !== undefined ? Number(latitude) : null,
           longitude !== undefined ? Number(longitude) : null,
           panelId
@@ -1381,7 +1754,7 @@ const server = http.createServer(async (req, res) => {
           panelId,
           actorUserId: Number(userId),
           actionTitle: 'Panel Settings Updated',
-          targetDetails: `Name: ${panelName.trim()}${city ? ' • City: ' + city.trim() : ''}${streetAddress ? ' • Address: ' + streetAddress.trim() : ''}`,
+          targetDetails: `Name: ${nameCheck.value} • City: ${cityCheck.value}${streetCheck.value ? ' • Address: ' + streetCheck.value : ''}`,
         });
         broadcastUpdate('panel_updated', { panelId });
         return sendJson(res, 200, getHomeownerBootstrap(Number(userId), panelId));
@@ -1389,35 +1762,93 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'DELETE' && parts.length === 3) {
         const { userId = 2 } = await parseBody(req);
+        const callerRole = getUserRoleForPanel(panelId, userId);
+        if (callerRole !== 'primary' && Number(panel.user_id) !== Number(userId)) {
+          return sendJson(res, 403, { error: 'Only the Primary Owner can remove this panel.' });
+        }
+
+        const now = new Date().toISOString();
+        const actorUser = db.prepare('SELECT full_name, email, primary_phone FROM users WHERE id = ?').get(Number(userId));
+        const ownerUser = panel.user_id ? db.prepare('SELECT full_name, email, primary_phone FROM users WHERE id = ?').get(panel.user_id) : actorUser;
+        const sensorCnt = db.prepare('SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ?').get(panelId).cnt;
+        const floorCnt = db.prepare('SELECT COUNT(*) AS cnt FROM floors WHERE panel_id = ?').get(panelId).cnt;
+
+        // Notify any Guest members that the Primary Owner removed this panel (UA-058)
+        const existingMemberIds = getPanelMemberUserIds(panelId).filter((uid) => Number(uid) !== Number(userId));
+        for (const memberUid of existingMemberIds) {
+          createUserNotification({
+            userId: memberUid,
+            panelId: null,
+            panelUid: panel.panel_uid,
+            eventType: 'account',
+            title: `Panel Removed — ${panel.panel_name}`,
+            body: `${actorUser ? actorUser.full_name : 'Primary Owner'} removed panel ${panel.panel_uid} at ${formatPKT(now)}.`,
+            tone: 'warning',
+            targetScreen: 'FD-15',
+          });
+          if (wsBridge) {
+            wsBridge.pushToUserApps(memberUid, {
+              event: 'PANEL_ACCESS_REMOVED',
+              panel_id: panel.panel_uid,
+              panel_db_id: panel.id,
+              panel_name: panel.panel_name,
+            });
+          }
+        }
+
+        // Save snapshot in deleted_panels so Admin Panels Directory "Deleted" tab displays it (AD-057)
+        db.prepare(`
+          INSERT INTO deleted_panels (panel_id, panel_uid, panel_name, owner_user_id, owner_name, owner_email, owner_phone, city, street_address, main_address, sensor_count, floor_count, deleted_by_name, deleted_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          panel.id,
+          panel.panel_uid,
+          panel.panel_name || panel.panel_uid,
+          panel.user_id || Number(userId),
+          ownerUser ? ownerUser.full_name : 'Homeowner',
+          ownerUser ? ownerUser.email : '',
+          ownerUser ? ownerUser.primary_phone : '',
+          panel.city || 'Lahore',
+          panel.street_address || '',
+          panel.main_address || '',
+          sensorCnt,
+          floorCnt,
+          actorUser ? actorUser.full_name : 'Primary Owner',
+          now
+        );
+
         // US-PNL-08: Unlink from user app & clear membership/sensors/floors; Admin keeps historical audit & incident records
         db.prepare('DELETE FROM panel_members WHERE panel_id = ?').run(panelId);
         db.prepare('DELETE FROM sensors WHERE panel_id = ?').run(panelId);
         db.prepare('DELETE FROM floors WHERE panel_id = ?').run(panelId);
-        db.prepare('UPDATE panels SET user_id = NULL, link_address_32bit = NULL WHERE id = ?').run(panelId);
+        db.prepare("UPDATE panels SET user_id = NULL, link_address_32bit = NULL, status = CASE WHEN status = 'In Alarm' THEN 'Working' ELSE status END WHERE id = ?").run(panelId);
         activePairingWindows.delete(panelId);
-        pendingPanelCommands.delete(panelId);
+        // Queue hardware reset so ESP32 also unpairs sensors when/if online
+        pendingPanelCommands.set(panelId, 'FACTORY_RESET_PANEL');
+        if (wsBridge) {
+          wsBridge.sendCommandToPanel(panelId, {
+            cmd: 'FACTORY_RESET_PANEL',
+            panel_id: panel.panel_uid,
+            timestamp: Math.floor(Date.now() / 1000),
+          });
+        }
         unlinkedPanelAnnouncedAt.delete(panelId);
         // Suppress immediate re-notification banner for 2 minutes after user intentionally removes this panel
         panelRemovedSuppressUntil.set(panelId, Date.now() + 120000);
 
-        const remainingCount = db
-          .prepare(`
-            SELECT COUNT(DISTINCT p.id) AS cnt
-            FROM panels p
-            LEFT JOIN panel_members pm ON pm.panel_id = p.id
-            WHERE p.status != 'Deleted' AND (p.user_id = ? OR pm.user_id = ?)
-          `)
-          .get(Number(userId), Number(userId)).cnt;
-        if (remainingCount === 0) {
-          db.prepare("UPDATE users SET account_status = 'Inactive' WHERE id = ?").run(Number(userId));
-        }
-
         writeAuditLog({
-          actorName: 'Homeowner',
+          actorName: actorUser ? actorUser.full_name : 'Homeowner',
           actorRole: 'Homeowner',
           actionType: 'PANEL_UNLINKED',
           panelUid: panel.panel_uid,
-          details: `Panel ${panel.panel_uid} removed from homeowner app; membership, sensors & floors cleared. Historical records preserved for Admin.`,
+          details: `${actorUser ? actorUser.full_name : 'Homeowner'} removed panel ${panel.panel_uid} (${panel.panel_name}); membership, sensors & floors cleared. Historical records preserved for Admin.`,
+        });
+        createAdminNotification({
+          category: 'system',
+          title: `Panel Removed — ${panel.panel_name} (${panel.panel_uid})`,
+          body: `${actorUser ? actorUser.full_name : 'Primary Owner'} removed panel ${panel.panel_uid} (${sensorCnt} sensor(s)).`,
+          panelId: panel.id,
+          targetScreen: 'W-12',
         });
 
         broadcastUpdate('panel_removed', { panelId, panelUid: panel.panel_uid });
@@ -1556,6 +1987,22 @@ const server = http.createServer(async (req, res) => {
           }).catch(() => {});
         }
       } else if (wasOffline && panel.user_id && wsBridge) {
+        createNotificationsForPanelMembers(panel.id, {
+          panelUid: panel.panel_uid,
+          eventType: 'panel_online',
+          title: `🟢 Panel Back Online — ${panel.panel_name}`,
+          body: `${panel.panel_uid} reconnected to Wi-Fi and monitoring is active.`,
+          tone: 'safe',
+          targetScreen: 'FD-15',
+          meta: { panelId: panel.id, panelUid: panel.panel_uid },
+        });
+        createAdminNotification({
+          category: 'offline_alert',
+          title: `Panel Back Online — ${panel.panel_name} (${panel.panel_uid})`,
+          body: `${panel.panel_uid} reconnected to Wi-Fi.`,
+          panelId: panel.id,
+          targetScreen: 'W-13',
+        });
         wsBridge.pushToPanelMembers(panel.id, {
           event: 'PANEL_ONLINE',
           panel_id: panel.panel_uid,
@@ -1586,6 +2033,13 @@ const server = http.createServer(async (req, res) => {
       if (ev === 'SELF_TEST_RESULT' && wsBridge) {
         pendingPanelCommands.delete(panel.id);
         const rawHex = String(body.sensor_address || '0x01').trim().replace(/^0x/i, '').toUpperCase().padStart(2, '0');
+        // Debounce duplicate SELF_TEST_RESULT bursts within 3 seconds (UA-073)
+        const testDebounceKey = `${panel.id}:${rawHex}`;
+        const lastTestMs = lastSelfTestEventAt.get(testDebounceKey) || 0;
+        if (Date.now() - lastTestMs < 3000) {
+          return sendJson(res, 200, { ok: true, debounced: true, pending_cmd: 'NORMAL_MODE' });
+        }
+        lastSelfTestEventAt.set(testDebounceKey, Date.now());
         const hasV = body.battery_voltage !== undefined && body.battery_voltage !== null && !Number.isNaN(Number(body.battery_voltage));
         const volt = hasV ? normalizeBatteryVoltage(body.battery_voltage) : 9.0;
         const pct = voltageToPercentage(volt);
@@ -1699,11 +2153,13 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Consume delivered one-shot commands immediately so panel NEVER loops back into Pairing / Test / Silence twice
+      // Consume delivered one-shot commands immediately so panel NEVER loops back into Pairing / Test / Silence / Reset twice
       if (
         nextCmd === 'ENTER_PAIRING_MODE' ||
+        nextCmd === 'EXIT_PAIRING_MODE' ||
         nextCmd === 'SILENCE_SIREN' ||
-        nextCmd === 'RUN_SELF_TEST'
+        nextCmd === 'RUN_SELF_TEST' ||
+        nextCmd === 'FACTORY_RESET_PANEL'
       ) {
         pendingPanelCommands.delete(panel.id);
         console.log(`[${formatPKT(nowIso)}] 📤 CMD_DELIVERED | ${nextCmd} -> Panel: ${panel.panel_uid}`);
@@ -1743,13 +2199,14 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ...wsResult, expiresAt });
     }
 
-    // Exit Hardware Sensor Pairing Mode on Panel (CMD: EXIT_PAIRING_MODE)
+    // Exit Hardware Sensor Pairing Mode on Panel (CMD: EXIT_PAIRING_MODE — UA-062)
     if (pathname.match(/^\/api\/panels\/\d+\/exit-pairing-mode$/) && method === 'POST') {
       const panelId = Number(pathname.split('/')[3]);
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
       activePairingWindows.delete(panelId);
-      pendingPanelCommands.delete(panelId);
+      // Queue EXIT_PAIRING_MODE so ESP32 breaks out of pairing_mode() on its next 4s poll!
+      pendingPanelCommands.set(panelId, 'EXIT_PAIRING_MODE');
       if (wsBridge) wsBridge.exitPairingSession(panel);
       return sendJson(res, 200, { ok: true, panelId, panelUid: panel.panel_uid });
     }
@@ -1979,13 +2436,18 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'PUT') {
         const { userId = 2, roomName, floorId, floorName, deviceType } = await parseBody(req);
-        if (!roomName || !roomName.trim()) {
-          return sendJson(res, 400, { error: 'Device name is required.' });
+        const callerRole = getUserRoleForPanel(sensor.panel_id, userId);
+        if (callerRole !== 'primary') {
+          return sendJson(res, 403, { error: 'Only the Primary Owner can edit or configure sensors.' });
         }
+        const roomCheck = validateCleanLabel(roomName, { label: 'Device Name', minLen: 2, maxLen: 30, required: true });
+        if (!roomCheck.ok) return sendJson(res, 400, { error: roomCheck.error });
 
         let nextFloorId = floorId ? Number(floorId) : sensor.floor_id;
         if (floorName && String(floorName).trim()) {
-          const cleanFloor = String(floorName).trim();
+          const floorCheck = validateCleanLabel(floorName, { label: 'Floor Name', minLen: 2, maxLen: 25, required: true });
+          if (!floorCheck.ok) return sendJson(res, 400, { error: floorCheck.error });
+          const cleanFloor = floorCheck.value;
           let targetFloor = db.prepare('SELECT * FROM floors WHERE panel_id = ? AND LOWER(floor_name) = ?').get(sensor.panel_id, cleanFloor.toLowerCase());
           if (!targetFloor) {
             const maxOrd = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS maxOrd FROM floors WHERE panel_id = ?').get(sensor.panel_id).maxOrd;
@@ -1999,10 +2461,28 @@ const server = http.createServer(async (req, res) => {
         const normType = rawType.includes('call') ? 'call' : rawType.includes('gas') ? 'gas' : 'smoke';
 
         db.prepare('UPDATE sensors SET room_name = ?, floor_id = COALESCE(?, floor_id), device_type = ?, last_updated_at = ? WHERE id = ?')
-          .run(roomName.trim(), nextFloorId, normType, new Date().toISOString(), sensorId);
+          .run(roomCheck.value, nextFloorId, normType, new Date().toISOString(), sensorId);
 
         const updatedEnriched = enrichSensor(db.prepare('SELECT * FROM sensors WHERE id = ?').get(sensorId));
         const flRow = nextFloorId ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(nextFloorId) : null;
+        const pRow = db.prepare('SELECT panel_uid, panel_name FROM panels WHERE id = ?').get(sensor.panel_id);
+        const actorUser = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(userId));
+
+        writeAuditLog({
+          actorName: actorUser ? actorUser.full_name : 'Homeowner',
+          actorRole: 'Homeowner',
+          actionType: 'SENSOR_CONFIGURED',
+          panelUid: pRow ? pRow.panel_uid : '—',
+          details: `${actorUser ? actorUser.full_name : 'Homeowner'} saved device "${updatedEnriched.display_name}" (${updatedEnriched.device_type_label}, ${updatedEnriched.sensor_uid}) on ${flRow ? flRow.floor_name : 'Unassigned Floor'}.`,
+        });
+        createAdminNotification({
+          category: 'system',
+          title: `Sensor Updated — ${updatedEnriched.display_name}`,
+          body: `${updatedEnriched.device_type_label} (${updatedEnriched.sensor_uid}) updated on ${pRow ? pRow.panel_name : 'Panel'} (${flRow ? flRow.floor_name : 'Unassigned'}).`,
+          panelId: sensor.panel_id,
+          targetScreen: 'W-13',
+        });
+
         notifyPanelPrimaryOwner({
           panelId: sensor.panel_id,
           actorUserId: Number(userId),
@@ -2016,9 +2496,14 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'DELETE') {
         const { userId = 2 } = await parseBody(req);
+        const callerRole = getUserRoleForPanel(sensor.panel_id, userId);
+        if (callerRole !== 'primary') {
+          return sendJson(res, 403, { error: 'Only the Primary Owner can remove sensors.' });
+        }
         const deletingEnriched = enrichSensor(sensor);
         const flRow = sensor.floor_id ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensor.floor_id) : null;
-        // Send CMD: RESET_SENSOR over WebSocket so panel transmits RF 'R' (0x52) to wipe sensor NVM
+        const pRow = db.prepare('SELECT panel_uid, panel_name FROM panels WHERE id = ?').get(sensor.panel_id);
+        const actorUser = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(userId));
         if (wsBridge && sensor.hex_address) {
           wsBridge.sendCommandToPanel(sensor.panel_id, {
             cmd: 'RESET_SENSOR',
@@ -2028,6 +2513,22 @@ const server = http.createServer(async (req, res) => {
           });
         }
         db.prepare('DELETE FROM sensors WHERE id = ?').run(sensorId);
+
+        writeAuditLog({
+          actorName: actorUser ? actorUser.full_name : 'Homeowner',
+          actorRole: 'Homeowner',
+          actionType: 'SENSOR_REMOVED',
+          panelUid: pRow ? pRow.panel_uid : '—',
+          details: `${actorUser ? actorUser.full_name : 'Homeowner'} removed ${deletingEnriched.display_name} (${deletingEnriched.sensor_uid}) from ${flRow ? flRow.floor_name : 'Unassigned Floor'}.`,
+        });
+        createAdminNotification({
+          category: 'system',
+          title: `Sensor Removed — ${deletingEnriched.display_name}`,
+          body: `${deletingEnriched.device_type_label} (${deletingEnriched.sensor_uid}) was removed from ${pRow ? pRow.panel_name : 'Panel'}.`,
+          panelId: sensor.panel_id,
+          targetScreen: 'W-13',
+        });
+
         notifyPanelPrimaryOwner({
           panelId: sensor.panel_id,
           actorUserId: Number(userId),
@@ -2039,7 +2540,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Silence Siren from Mobile App (M-36 -> M-37 / US-ALR-03)
+    // Silence Siren from Mobile App (M-36 -> M-37 / US-ALR-03 / Manual #3 & #5 & UA-090)
     if (pathname.match(/^\/api\/incidents\/\d+\/silence-siren$/) && method === 'POST') {
       const incidentId = Number(pathname.split('/')[3]);
       const { userId = 2 } = await parseBody(req);
@@ -2047,30 +2548,50 @@ const server = http.createServer(async (req, res) => {
       if (!inc) return sendJson(res, 404, { error: 'Incident not found' });
 
       const now = new Date().toISOString();
+      const actorUser = db.prepare('SELECT id, full_name, email FROM users WHERE id = ?').get(Number(userId));
+      const actorRole = getUserRoleForPanel(inc.panel_id, userId) === 'primary' ? 'Primary' : 'Guest';
+      const actorLabel = `${actorUser ? actorUser.full_name : 'Homeowner'} (${actorRole})`;
+
       db.prepare('UPDATE incidents SET siren_silenced = 1, siren_silenced_at = ? WHERE id = ?').run(now, incidentId);
+
+      // Clear stuck 'In Alarm' status on panel & sensors immediately (Manual #3)
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(inc.panel_id);
+      const isPanelOnline = wsBridge ? wsBridge.isPanelConnected(inc.panel_id) : (panel && panel.status !== 'Offline');
+      const nextPanelStatus = isPanelOnline ? 'Working' : 'Offline';
+      db.prepare('UPDATE panels SET status = ? WHERE id = ?').run(nextPanelStatus, inc.panel_id);
+      db.prepare("UPDATE sensors SET status = 'Online', last_updated_at = ? WHERE panel_id = ? AND status = 'In Alarm'").run(now, inc.panel_id);
 
       db.prepare(`
         INSERT INTO incident_timeline (incident_id, actor, event_type, description, tone, created_at)
-        VALUES (?, 'Homeowner', 'siren_silenced', 'Homeowner silenced local siren from Mobile App (M-36). Alarm remains active.', 'warning', ?)
-      `).run(incidentId, now);
+        VALUES (?, ?, 'siren_silenced', ?, 'warning', ?)
+      `).run(incidentId, actorLabel, `Siren silenced by ${actorLabel} via Mobile App.`, now);
 
       writeHistoryEvent({
         panelId: inc.panel_id,
         userId: Number(userId),
         eventType: 'siren_silenced',
-        title: `Siren Silenced from Mobile App (${inc.incident_code})`,
-        locationText: 'Alarm remains open until panel clears',
-        outcomeText: 'Siren Muted',
+        title: `Siren Silenced by ${actorLabel} (${inc.incident_code})`,
+        locationText: panel ? `${panel.panel_name} • ${panel.panel_uid}` : inc.incident_code,
+        outcomeText: `Silenced by ${actorUser ? actorUser.full_name : 'Homeowner'}`,
       });
 
-      const panel = db.prepare('SELECT panel_uid FROM panels WHERE id = ?').get(inc.panel_id);
       writeAuditLog({
-        actorName: 'Homeowner (App)',
+        actorName: actorLabel,
         actorRole: 'Homeowner',
         actionType: 'SIREN_SILENCED',
         incidentCode: inc.incident_code,
         panelUid: panel ? panel.panel_uid : '—',
-        details: `Homeowner silenced local panel siren via Mobile App on ${inc.incident_code}.`,
+        details: `${actorLabel} silenced local panel siren via Mobile App on ${inc.incident_code}.`,
+      });
+
+      createNotificationsForPanelMembers(inc.panel_id, {
+        panelUid: panel ? panel.panel_uid : '',
+        eventType: 'siren_silenced',
+        title: `Siren Silenced by ${actorLabel}`,
+        body: `Alarm ${inc.incident_code} on ${panel ? panel.panel_name : 'Panel'} was silenced by ${actorLabel} at ${formatPKT(now)}.`,
+        tone: 'warning',
+        targetScreen: 'FD-15',
+        meta: { incidentId, panelId: inc.panel_id, panelUid: panel ? panel.panel_uid : '', silencedBy: actorLabel },
       });
 
       // Forward CMD: SILENCE_SIREN to physical panel & notify all logged-in family phones over WebSocket
@@ -2085,6 +2606,7 @@ const server = http.createServer(async (req, res) => {
           event: 'SIREN_SILENCED',
           incident_id: incidentId,
           panel_id: panel ? panel.panel_uid : inc.panel_id,
+          silenced_by: actorLabel,
           timestamp: Math.floor(Date.now() / 1000),
         });
       }
@@ -2092,11 +2614,11 @@ const server = http.createServer(async (req, res) => {
       notifyPanelPrimaryOwner({
         panelId: inc.panel_id,
         actorUserId: Number(userId),
-        actionTitle: 'Alarm Siren Silenced from App',
-        targetDetails: `Incident ${inc.incident_code} siren silenced on panel ${panel ? panel.panel_uid : inc.panel_id}`,
+        actionTitle: `Alarm Siren Silenced by ${actorLabel}`,
+        targetDetails: `Incident ${inc.incident_code} siren silenced by ${actorLabel} on panel ${panel ? panel.panel_uid : inc.panel_id}`,
       });
 
-      broadcastUpdate('siren_silenced', { incidentId });
+      broadcastUpdate('siren_silenced', { incidentId, panelId: inc.panel_id, silencedBy: actorLabel });
       return sendJson(res, 200, {
         ok: true,
         incident: getFullIncident(incidentId),
@@ -2124,8 +2646,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Please enter a valid user Email address.' });
       }
 
-      const normRole = String(accessRole || 'secondary').toLowerCase() === 'guest' ? 'guest' : 'secondary';
-      const registeredUser = db.prepare('SELECT id, full_name, email, primary_phone FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      const normRole = 'guest'; // Only Primary & Guest roles exist (Manual #2)
+      const registeredUser = db.prepare("SELECT id, full_name, email, primary_phone FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
       if (registeredUser && Number(registeredUser.id) === Number(panel.user_id)) {
         return sendJson(res, 400, { error: 'You are already the Primary Owner of this panel.' });
       }
@@ -2207,7 +2729,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === 'PUT') {
-        const normRole = String(accessRole || 'secondary').toLowerCase() === 'guest' ? 'guest' : 'secondary';
+        const normRole = 'guest'; // Only Primary & Guest roles exist (Manual #2)
         db.prepare('UPDATE panel_members SET access_role = ? WHERE id = ?').run(normRole, memberId);
         if (wsBridge && member.user_id) {
           wsBridge.pushToUserApps(member.user_id, {
@@ -2264,16 +2786,23 @@ const server = http.createServer(async (req, res) => {
       }
 
       const now = new Date().toISOString();
-      // SYS-13: Mark customer as Deleted, unlink panels & purge push tokens, but KEEP customer record, incidents & audit logs!
-      db.prepare("UPDATE users SET account_status = 'Deleted', deleted_at = ? WHERE id = ?").run(now, user.id);
-      db.prepare("UPDATE panels SET status = 'Deleted', link_address_32bit = NULL WHERE user_id = ?").run(user.id);
+      const origEmail = String(user.email || '').trim().toLowerCase();
+      const archivedEmail = `deleted_${user.id}_${Date.now()}_${origEmail}`;
+      // SYS-13 + Manual #8: Archive email so user CAN re-register a new account with the same email,
+      // while preserving deleted_original_email, incidents & audit logs for legal compliance!
+      db.prepare(
+        "UPDATE users SET account_status = 'Deleted', deleted_at = ?, deleted_original_email = ?, email = ? WHERE id = ?"
+      ).run(now, origEmail, archivedEmail, user.id);
+      db.prepare('DELETE FROM panel_members WHERE user_id = ?').run(user.id);
+      db.prepare("UPDATE panels SET user_id = NULL, link_address_32bit = NULL WHERE user_id = ?").run(user.id);
       db.prepare('DELETE FROM user_devices WHERE user_id = ?').run(user.id);
+      db.prepare('DELETE FROM user_notifications WHERE user_id = ?').run(user.id);
 
       writeAuditLog({
         actorName: user.full_name,
         actorRole: 'Homeowner',
         actionType: 'ACCOUNT_DELETED_RETENTION',
-        details: `Homeowner ${user.full_name} (${user.email}) deleted app account. App sessions & push tokens purged; full legal record preserved as Deleted (SYS-13).`,
+        details: `Homeowner ${user.full_name} (${origEmail}) deleted app account. Push tokens purged; email freed for future re-registration; legal audit preserved (SYS-13).`,
       });
 
       broadcastUpdate('account_deleted', { userId: user.id });
@@ -2467,64 +2996,118 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Mark All Admin Notifications Read (W-17 / US-ADM-21)
-    if (pathname === '/api/admin/notifications/mark-all-read' && method === 'POST') {
-      db.prepare('UPDATE admin_notifications SET is_read = 1').run();
+    // Admin Notifications — Single Read, Mark All Read, Delete (AD-034..037, AD-062)
+    if (pathname.match(/^\/api\/admin\/notifications\/\d+\/read$/) && method === 'PUT') {
+      const notifId = Number(pathname.split('/')[4]);
+      db.prepare('UPDATE admin_notifications SET is_read = 1 WHERE id = ?').run(notifId);
+      broadcastUpdate('admin_notification_read', { notifId });
       return sendJson(res, 200, getAdminBootstrap());
     }
 
-    // Manage Operators (W-18 / US-ADM-22)
+    if (pathname.match(/^\/api\/admin\/notifications\/\d+$/) && method === 'DELETE') {
+      const notifId = Number(pathname.split('/')[4]);
+      db.prepare('DELETE FROM admin_notifications WHERE id = ?').run(notifId);
+      broadcastUpdate('admin_notification_deleted', { notifId });
+      return sendJson(res, 200, getAdminBootstrap());
+    }
+
+    if (pathname === '/api/admin/notifications/mark-all-read' && method === 'POST') {
+      db.prepare('UPDATE admin_notifications SET is_read = 1').run();
+      broadcastUpdate('admin_notifications_all_read', {});
+      return sendJson(res, 200, getAdminBootstrap());
+    }
+
+    // Manage Operators (W-18 / AD-005, AD-039, AD-064)
     if (pathname === '/api/admin/operators' && method === 'POST') {
-      const { fullName, email, role = 'operator', shiftLabel = 'Shift A • 08:00–16:00 PKT' } = await parseBody(req);
-      if (!fullName || !email) return sendJson(res, 400, { error: 'Operator name and email are required.' });
-      const cleanEmail = String(email).trim().toLowerCase();
-      const exists = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+      const { fullName, email, password, role = 'operator', callerRole = 'admin' } = await parseBody(req);
+      if (String(callerRole).toLowerCase() !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an Administrator can create Operator accounts.' });
+      }
+      const nameCheck = validateFullName(fullName, 30);
+      if (!nameCheck.ok) return sendJson(res, 400, { error: nameCheck.error });
+      const emailCheck = validateEmailAddress(email);
+      if (!emailCheck.ok) return sendJson(res, 400, { error: emailCheck.error });
+      const passCheck = validatePasswordRule(password);
+      if (!passCheck.ok) return sendJson(res, 400, { error: passCheck.error });
+
+      const cleanEmail = emailCheck.value;
+      const exists = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
       if (exists) return sendJson(res, 409, { error: 'An account with this email already exists.' });
 
       db.prepare(`
         INSERT INTO users (full_name, email, password_hash, role, location_name, account_status, verified, shift_label, created_at)
-        VALUES (?, ?, 'Admin1234', ?, 'Central Monitoring HQ', 'Active', 1, ?, ?)
-      `).run(fullName.trim(), cleanEmail, role, shiftLabel, new Date().toISOString());
+        VALUES (?, ?, ?, ?, 'Central Monitoring HQ', 'Active', 1, '', ?)
+      `).run(nameCheck.value, cleanEmail, passCheck.value, role === 'supervisor' ? 'supervisor' : 'operator', new Date().toISOString());
 
-      writeAuditLog({
-        actorName: 'Husnain (Admin)',
-        actorRole: 'Admin',
-        actionType: 'OPERATOR_INVITED',
-        details: `Created ${role} account for ${fullName.trim()} (${cleanEmail}) on ${shiftLabel}.`,
+      const mailRes = await sendOperatorWelcomeEmail({
+        to: cleanEmail,
+        fullName: nameCheck.value,
+        password: passCheck.value,
       });
 
-      return sendJson(res, 201, getAdminBootstrap());
+      writeAuditLog({
+        actorName: 'Administrator',
+        actorRole: 'Admin',
+        actionType: 'OPERATOR_INVITED',
+        details: `Created ${role} account for ${nameCheck.value} (${cleanEmail}). Credentials email ${mailRes.sent ? 'sent' : 'logged'}.`,
+      });
+
+      broadcastUpdate('operator_created', { email: cleanEmail });
+      return sendJson(res, 201, { ...getAdminBootstrap(), emailSent: mailRes.sent });
     }
 
     if (pathname.match(/^\/api\/admin\/operators\/\d+\/toggle$/) && method === 'POST') {
       const opId = Number(pathname.split('/')[4]);
+      const { callerRole = 'admin' } = await parseBody(req);
+      if (String(callerRole).toLowerCase() !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an Administrator can activate or deactivate Operators.' });
+      }
       const op = db.prepare('SELECT * FROM users WHERE id = ?').get(opId);
       if (!op) return sendJson(res, 404, { error: 'Operator not found' });
+      if (op.role === 'admin') {
+        return sendJson(res, 400, { error: 'Primary Admin account cannot be deactivated.' });
+      }
       const nextStatus = op.account_status === 'Active' ? 'Inactive' : 'Active';
       db.prepare('UPDATE users SET account_status = ? WHERE id = ?').run(nextStatus, opId);
 
       writeAuditLog({
-        actorName: 'Husnain (Admin)',
+        actorName: 'Administrator',
         actorRole: 'Admin',
         actionType: nextStatus === 'Active' ? 'OPERATOR_REACTIVATED' : 'OPERATOR_DEACTIVATED',
         details: `${op.full_name} (${op.email}) status changed to ${nextStatus}.`,
       });
 
+      broadcastUpdate('operator_toggled', { opId, status: nextStatus });
       return sendJson(res, 200, getAdminBootstrap());
     }
 
-    // Update Admin Console & SLA Settings (W-19 / US-ADM-24..26)
+    // Update Admin Console & SLA Settings (W-19 / AD-040, AD-052, AD-065)
     if (pathname === '/api/admin/settings' && method === 'PUT') {
       const body = await parseBody(req);
       const now = new Date().toISOString();
+      const isOperator = String(body.callerRole || 'admin').toLowerCase() === 'operator';
 
-      if (body.adminName) {
-        db.prepare("UPDATE users SET full_name = ? WHERE role = 'admin' AND id = 1").run(body.adminName.trim());
+      if (body.incident_email_recipient !== undefined && String(body.incident_email_recipient).trim() !== '') {
+        const emCheck = validateEmailAddress(body.incident_email_recipient);
+        if (!emCheck.ok) return sendJson(res, 400, { error: `Incident Email Recipient: ${emCheck.error}` });
+        body.incident_email_recipient = emCheck.value;
+      }
+      if (body.panel_offline_threshold_seconds !== undefined) {
+        const thresh = Number(body.panel_offline_threshold_seconds);
+        if (Number.isNaN(thresh) || thresh < 15 || thresh > 600) {
+          return sendJson(res, 400, { error: 'Offline threshold must be a number between 15 and 600 seconds.' });
+        }
+      }
+      if (body.adminName !== undefined && !isOperator) {
+        const nc = validateFullName(body.adminName, 30);
+        if (!nc.ok) return sendJson(res, 400, { error: `Admin Name: ${nc.error}` });
+        db.prepare("UPDATE users SET full_name = ? WHERE role = 'admin' AND id = 1").run(nc.value);
       }
 
       const allowedKeys = [
         'sla_confirm_fire_seconds',
         'sla_final_decision_seconds',
+        'fire_sound_enabled',
         'non_fire_sound_enabled',
         'incident_email_recipient',
         'panel_offline_threshold_seconds',
@@ -2540,10 +3123,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       writeAuditLog({
-        actorName: body.adminName || 'Husnain (Admin)',
-        actorRole: 'Admin',
+        actorName: body.adminName || 'Administrator',
+        actorRole: isOperator ? 'Operator' : 'Admin',
         actionType: 'ADMIN_SETTINGS_UPDATED',
-        details: `Updated console SLA timers & notification settings (1-min SLA: ${body.sla_confirm_fire_seconds || 60}s, 5-min SLA: ${body.sla_final_decision_seconds || 300}s).`,
+        details: `Updated console settings (Fire Sound: ${body.fire_sound_enabled ?? 'unchanged'}, Non-Fire Sound: ${body.non_fire_sound_enabled ?? 'unchanged'}, Offline Threshold: ${body.panel_offline_threshold_seconds || 35}s).`,
       });
 
       broadcastUpdate('admin_settings_updated', {});
@@ -2925,8 +3508,9 @@ wsBridge = attachWebSocketBridge(server, {
 setInterval(() => {
   try {
     if (!wsBridge || Date.now() - SERVER_BOOT_MS < 25000) return;
-    const workingPanels = db.prepare("SELECT * FROM panels WHERE status = 'Working'").all();
-    for (const p of workingPanels) {
+    // Check BOTH 'Working' AND 'In Alarm' panels so an unplugged panel never stays stuck in 'In Alarm' (Manual #3)
+    const activePanels = db.prepare("SELECT * FROM panels WHERE status IN ('Working', 'In Alarm')").all();
+    for (const p of activePanels) {
       if (!wsBridge.isPanelConnected(p.id)) {
         const offNow = new Date().toISOString();
         db.prepare("UPDATE panels SET status = 'Offline', offline_since = COALESCE(offline_since, ?) WHERE id = ?").run(
@@ -2944,6 +3528,22 @@ setInterval(() => {
             locationText: p.panel_name,
             outcomeText: 'Offline',
           });
+          createAdminNotification({
+            category: 'offline_alert',
+            title: `Panel Offline — ${p.panel_name} (${p.panel_uid})`,
+            body: `${p.panel_uid} lost power or Wi-Fi connection.`,
+            panelId: p.id,
+            targetScreen: 'W-13',
+          });
+          createNotificationsForPanelMembers(p.id, {
+            panelUid: p.panel_uid,
+            eventType: 'panel_offline',
+            title: `🔴 Panel Offline — ${p.panel_name}`,
+            body: `${p.panel_uid} lost power or Wi-Fi connection. Check panel immediately.`,
+            tone: 'danger',
+            targetScreen: 'FD-13',
+            meta: { panelId: p.id, panelUid: p.panel_uid },
+          });
           wsBridge.pushToPanelMembers(p.id, {
             event: 'PANEL_OFFLINE',
             panel_id: p.panel_uid,
@@ -2953,7 +3553,7 @@ setInterval(() => {
           sendPushToPanelMembers(p.id, {
             title: `🔴 Panel Offline — ${p.panel_name}`,
             body: `${p.panel_uid} lost power or Wi-Fi connection. Check panel immediately.`,
-            channelId: 'fire-alerts',
+            channelId: 'panel-status',
             priority: 'high',
             data: { targetScreen: 'FD-13', panelUid: p.panel_uid },
           }).catch(() => {});
@@ -2964,7 +3564,7 @@ setInterval(() => {
   } catch (err) {
     console.error('[WATCHDOG-ERROR]', err.message);
   }
-}, 5000);
+}, 3000);
 
 server.listen(PORT, () => {
   console.log(`====================================================================`);
