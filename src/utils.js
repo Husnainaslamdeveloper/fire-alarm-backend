@@ -86,10 +86,10 @@ function validatePasswordRule(raw) {
 function normalizePakistaniPhone(raw) {
   const stripped = String(raw || '').trim().replace(/[\s\-().]/g, '');
   if (!stripped) return '';
-  if (stripped.startsWith('+92')) return '+92' + stripped.slice(3);
-  if (stripped.startsWith('0092')) return '+92' + stripped.slice(4);
-  if (stripped.startsWith('92') && stripped.length === 12) return '+92' + stripped.slice(2);
-  if (stripped.startsWith('0') && stripped.length === 11) return '+92' + stripped.slice(1);
+  if (stripped.startsWith('00') && stripped.length >= 12) return '+' + stripped.slice(2);
+  if (stripped.startsWith('+')) return stripped;
+  if (stripped.startsWith('92') && stripped.length === 12) return '+' + stripped;
+  if (stripped.startsWith('03') && stripped.length === 11) return '+92' + stripped.slice(1);
   if (stripped.startsWith('3') && stripped.length === 10) return '+92' + stripped;
   return stripped;
 }
@@ -100,12 +100,17 @@ function validatePakistaniPhone(raw, { required = true, label = 'Phone Number' }
     return required ? { ok: false, error: `${label} is required.` } : { ok: true, value: '' };
   }
   if (/[a-zA-Z]/.test(rawStr) || hasEmoji(rawStr)) {
-    return { ok: false, error: `${label} must contain digits only.` };
+    return { ok: false, error: `${label} must contain digits only (with optional + country code).` };
   }
   const norm = normalizePakistaniPhone(rawStr);
-  // Valid Pakistani mobile: +923XXXXXXXXX (13 chars, i.e. 03XX-XXXXXXX = 11 local digits)
-  if (!/^\+923\d{9}$/.test(norm)) {
-    return { ok: false, error: `${label} must be a valid Pakistani mobile number (e.g. +92 300 1234567 or 03001234567).` };
+  // Accept valid international E.164 numbers (+ followed by 10-15 digits, including +923XXXXXXXXX)
+  // OR valid 10-15 digit local/international numeric strings
+  const digitsOnly = norm.replace(/^\+/, '');
+  if (!/^\+?\d{10,15}$/.test(norm) || /^0+$/.test(digitsOnly)) {
+    return { ok: false, error: `${label} must be a valid phone number with country code (10–15 digits, e.g. +92 300 1234567 or +1 415 5552671).` };
+  }
+  if (norm.startsWith('+92') && !/^\+923\d{9}$/.test(norm)) {
+    return { ok: false, error: `${label} for Pakistan (+92) must be a valid 10-digit mobile number after +92 (e.g. +92 300 1234567).` };
   }
   return { ok: true, value: norm };
 }

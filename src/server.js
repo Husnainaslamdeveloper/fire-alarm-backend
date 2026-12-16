@@ -38,6 +38,7 @@ const {
   sendPanelActivityEmail,
   sendPanelInviteEmail,
   sendOperatorWelcomeEmail,
+  sendPanelStatusEmail,
   isGmailConfigured,
 } = require('./mailer');
 const { attachWebSocketBridge, formatHexPrefixed } = require('./wsBridge');
@@ -596,7 +597,7 @@ function getAdminBootstrap() {
     };
   });
 
-  const operators = db.prepare("SELECT id, full_name, email, role, account_status, shift_label, primary_phone, created_at FROM users WHERE role IN ('admin', 'operator', 'supervisor') ORDER BY id ASC").all().map((op) => ({
+  const operators = db.prepare("SELECT id, full_name, email, role, account_status, shift_label, primary_phone, created_at FROM users WHERE role IN ('admin', 'operator', 'supervisor') AND account_status != 'Deleted' ORDER BY id ASC").all().map((op) => ({
     ...op,
     created_pkt: formatPKT(op.created_at),
   }));
@@ -973,6 +974,18 @@ const server = http.createServer(async (req, res) => {
           emailError: mailResult.sent ? null : mailResult.reason,
           resentUnverified: true,
         });
+      }
+
+      // Archive any legacy Deleted row still holding cleanEmail so re-signup never hits UNIQUE constraint
+      const legacyDeleted = db
+        .prepare("SELECT id, email FROM users WHERE LOWER(email) = ? AND account_status = 'Deleted'")
+        .all(cleanEmail);
+      for (const du of legacyDeleted) {
+        db.prepare('UPDATE users SET deleted_original_email = COALESCE(deleted_original_email, ?), email = ? WHERE id = ?').run(
+          cleanEmail,
+          `deleted_${du.id}_${Date.now()}_${cleanEmail}`,
+          du.id
+        );
       }
 
       const result = db.prepare(`
@@ -2015,6 +2028,29 @@ const server = http.createServer(async (req, res) => {
           channelId: 'panel-status',
           data: { targetScreen: 'FD-15', panelUid: panel.panel_uid },
         }).catch(() => {});
+        // Send Panel Back Online email to Primary Owner and linked panel members
+        {
+          const ownerR = db.prepare('SELECT email, full_name FROM users WHERE id = ?').get(panel.user_id);
+          const memR = db.prepare('SELECT member_email, member_name FROM panel_members WHERE panel_id = ?').all(panel.id);
+          const recMap = new Map();
+          if (ownerR && ownerR.email) recMap.set(ownerR.email.toLowerCase(), ownerR.full_name || 'Homeowner');
+          for (const mr of memR) {
+            if (mr.member_email && !recMap.has(mr.member_email.toLowerCase())) {
+              recMap.set(mr.member_email.toLowerCase(), mr.member_name || 'Family Member');
+            }
+          }
+          for (const [em, rName] of recMap.entries()) {
+            sendPanelStatusEmail({
+              to: em,
+              recipientName: rName,
+              panelUid: panel.panel_uid,
+              panelName: panel.panel_name,
+              city: panel.city || 'Lahore',
+              isOnline: true,
+              timestampPkt: formatPKT(nowIso),
+            }).catch(() => {});
+          }
+        }
         broadcastUpdate('panel_online', { panelId: panel.id, panelUid: panel.panel_uid });
       }
 
@@ -2087,7 +2123,12 @@ const server = http.createServer(async (req, res) => {
           wsBridge.pushToAllAppSockets(testPayload);
         }
         broadcastUpdate('self_test_completed', testPayload);
-        return sendJson(res, 200, { ok: true, ...testPayload, pending_cmd: 'NORMAL_MODE' });
+        // If all paired sensors on this panel have now passed self-test, immediately instruct ESP32 to exit test_mode (UA-073)
+        const remainingPending = db
+          .prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND COALESCE(last_test_result, 'Pending') != 'Passed'")
+          .get(panel.id).cnt;
+        const postTestCmd = remainingPending === 0 ? 'EXIT_TEST_MODE' : 'NORMAL_MODE';
+        return sendJson(res, 200, { ok: true, ...testPayload, pending_cmd: postTestCmd });
       }
       if (ev === 'SIREN_SILENCED' && wsBridge) {
         pendingPanelCommands.delete(panel.id);
@@ -2159,6 +2200,7 @@ const server = http.createServer(async (req, res) => {
         nextCmd === 'EXIT_PAIRING_MODE' ||
         nextCmd === 'SILENCE_SIREN' ||
         nextCmd === 'RUN_SELF_TEST' ||
+        nextCmd === 'EXIT_TEST_MODE' ||
         nextCmd === 'FACTORY_RESET_PANEL'
       ) {
         pendingPanelCommands.delete(panel.id);
@@ -2266,6 +2308,22 @@ const server = http.createServer(async (req, res) => {
         totalCount: sensors.length,
         bootstrap: getHomeownerBootstrap(Number(userId), panelId),
       });
+    }
+
+    // Exit Hardware Self-Test Mode immediately when user clicks Stop Test / Done (UA-073)
+    if (pathname.match(/^\/api\/panels\/\d+\/exit-test-mode$/) && method === 'POST') {
+      const panelId = Number(pathname.split('/')[3]);
+      const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
+      if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
+      pendingPanelCommands.set(panel.id, 'EXIT_TEST_MODE');
+      if (wsBridge) {
+        wsBridge.sendCommandToPanel(panel.id, {
+          cmd: 'EXIT_TEST_MODE',
+          panel_id: panel.panel_uid,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+      }
+      return sendJson(res, 200, { ok: true, panelUid: panel.panel_uid });
     }
 
     // Floor Management (M-24..M-26 / US-FLR-01..05)
@@ -3017,10 +3075,20 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getAdminBootstrap());
     }
 
-    // Manage Operators (W-18 / AD-005, AD-039, AD-064)
+    // Manage Operators (W-18 / AD-005, AD-039, AD-064 — Create, Edit, Toggle Active/Inactive, Delete)
+    const resolveAdminActor = (body = {}) => {
+      if (body.actorUserId) {
+        const u = db.prepare('SELECT id, full_name, role FROM users WHERE id = ?').get(Number(body.actorUserId));
+        if (u) return { id: u.id, name: u.full_name, role: String(u.role || '').toLowerCase() };
+      }
+      return { id: 1, name: 'Administrator', role: String(body.callerRole || 'admin').toLowerCase() };
+    };
+
     if (pathname === '/api/admin/operators' && method === 'POST') {
-      const { fullName, email, password, role = 'operator', callerRole = 'admin' } = await parseBody(req);
-      if (String(callerRole).toLowerCase() !== 'admin') {
+      const body = await parseBody(req);
+      const { fullName, email, password, role = 'operator' } = body;
+      const actor = resolveAdminActor(body);
+      if (actor.role !== 'admin') {
         return sendJson(res, 403, { error: 'Only an Administrator can create Operator accounts.' });
       }
       const nameCheck = validateFullName(fullName, 30);
@@ -3034,6 +3102,16 @@ const server = http.createServer(async (req, res) => {
       const exists = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
       if (exists) return sendJson(res, 409, { error: 'An account with this email already exists.' });
 
+      // Free any archived/deleted legacy email row before creating operator
+      const legacyDelOp = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND account_status = 'Deleted'").all(cleanEmail);
+      for (const du of legacyDelOp) {
+        db.prepare('UPDATE users SET deleted_original_email = COALESCE(deleted_original_email, ?), email = ? WHERE id = ?').run(
+          cleanEmail,
+          `deleted_${du.id}_${Date.now()}_${cleanEmail}`,
+          du.id
+        );
+      }
+
       db.prepare(`
         INSERT INTO users (full_name, email, password_hash, role, location_name, account_status, verified, shift_label, created_at)
         VALUES (?, ?, ?, ?, 'Central Monitoring HQ', 'Active', 1, '', ?)
@@ -3046,20 +3124,21 @@ const server = http.createServer(async (req, res) => {
       });
 
       writeAuditLog({
-        actorName: 'Administrator',
+        actorName: actor.name,
         actorRole: 'Admin',
         actionType: 'OPERATOR_INVITED',
-        details: `Created ${role} account for ${nameCheck.value} (${cleanEmail}). Credentials email ${mailRes.sent ? 'sent' : 'logged'}.`,
+        details: `Created ${role} account for ${nameCheck.value} (${cleanEmail}). Credentials email ${mailRes.sent ? 'sent' : 'failed: ' + (mailRes.reason || '')}.`,
       });
 
       broadcastUpdate('operator_created', { email: cleanEmail });
-      return sendJson(res, 201, { ...getAdminBootstrap(), emailSent: mailRes.sent });
+      return sendJson(res, 201, { ...getAdminBootstrap(), emailSent: mailRes.sent, emailError: mailRes.sent ? null : mailRes.reason });
     }
 
     if (pathname.match(/^\/api\/admin\/operators\/\d+\/toggle$/) && method === 'POST') {
       const opId = Number(pathname.split('/')[4]);
-      const { callerRole = 'admin' } = await parseBody(req);
-      if (String(callerRole).toLowerCase() !== 'admin') {
+      const body = await parseBody(req);
+      const actor = resolveAdminActor(body);
+      if (actor.role !== 'admin') {
         return sendJson(res, 403, { error: 'Only an Administrator can activate or deactivate Operators.' });
       }
       const op = db.prepare('SELECT * FROM users WHERE id = ?').get(opId);
@@ -3071,7 +3150,7 @@ const server = http.createServer(async (req, res) => {
       db.prepare('UPDATE users SET account_status = ? WHERE id = ?').run(nextStatus, opId);
 
       writeAuditLog({
-        actorName: 'Administrator',
+        actorName: actor.name,
         actorRole: 'Admin',
         actionType: nextStatus === 'Active' ? 'OPERATOR_REACTIVATED' : 'OPERATOR_DEACTIVATED',
         details: `${op.full_name} (${op.email}) status changed to ${nextStatus}.`,
@@ -3081,16 +3160,110 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getAdminBootstrap());
     }
 
+    // Edit Operator Details (W-18 / AD-064)
+    if (pathname.match(/^\/api\/admin\/operators\/\d+$/) && method === 'PUT') {
+      const opId = Number(pathname.split('/')[4]);
+      const body = await parseBody(req);
+      const actor = resolveAdminActor(body);
+      if (actor.role !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an Administrator can edit Operator details.' });
+      }
+      const op = db.prepare('SELECT * FROM users WHERE id = ?').get(opId);
+      if (!op) return sendJson(res, 404, { error: 'Operator not found.' });
+      if (op.role === 'admin' && op.id === 1) {
+        return sendJson(res, 400, { error: 'Edit primary Admin details from Admin Settings instead.' });
+      }
+      const nameCheck = validateFullName(body.fullName !== undefined ? body.fullName : op.full_name, 30);
+      if (!nameCheck.ok) return sendJson(res, 400, { error: nameCheck.error });
+      const emailCheck = validateEmailAddress(body.email !== undefined ? body.email : op.email);
+      if (!emailCheck.ok) return sendJson(res, 400, { error: emailCheck.error });
+      const cleanEmail = emailCheck.value;
+      const dup = db
+        .prepare("SELECT id FROM users WHERE LOWER(email) = ? AND id != ? AND account_status != 'Deleted'")
+        .get(cleanEmail, opId);
+      if (dup) return sendJson(res, 409, { error: 'Another account with this email already exists.' });
+
+      let nextPassword = op.password_hash;
+      if (body.password && String(body.password).length > 0) {
+        const passCheck = validatePasswordRule(body.password);
+        if (!passCheck.ok) return sendJson(res, 400, { error: passCheck.error });
+        nextPassword = passCheck.value;
+      }
+
+      db.prepare('UPDATE users SET full_name = ?, email = ?, password_hash = ?, updated_at = ? WHERE id = ?').run(
+        nameCheck.value,
+        cleanEmail,
+        nextPassword,
+        new Date().toISOString(),
+        opId
+      );
+
+      writeAuditLog({
+        actorName: actor.name,
+        actorRole: 'Admin',
+        actionType: 'OPERATOR_UPDATED',
+        details: `Updated operator #${opId}: ${nameCheck.value} (${cleanEmail}).`,
+      });
+
+      broadcastUpdate('operator_updated', { opId });
+      return sendJson(res, 200, getAdminBootstrap());
+    }
+
+    // Delete Operator Account (W-18 / AD-064)
+    if (pathname.match(/^\/api\/admin\/operators\/\d+$/) && method === 'DELETE') {
+      const opId = Number(pathname.split('/')[4]);
+      const body = await parseBody(req);
+      const actor = resolveAdminActor(body);
+      if (actor.role !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an Administrator can delete Operator accounts.' });
+      }
+      const op = db.prepare('SELECT * FROM users WHERE id = ?').get(opId);
+      if (!op) return sendJson(res, 404, { error: 'Operator not found.' });
+      if (op.role === 'admin' || op.id === 1 || op.id === actor.id) {
+        return sendJson(res, 400, { error: 'Primary Admin account cannot be deleted.' });
+      }
+      const now = new Date().toISOString();
+      const origEmail = String(op.email || '').trim().toLowerCase();
+      db.prepare(
+        "UPDATE users SET account_status = 'Deleted', deleted_at = ?, deleted_original_email = ?, email = ? WHERE id = ?"
+      ).run(now, origEmail, `deleted_${op.id}_${Date.now()}_${origEmail}`, op.id);
+
+      writeAuditLog({
+        actorName: actor.name,
+        actorRole: 'Admin',
+        actionType: 'OPERATOR_DELETED',
+        details: `Deleted operator account ${op.full_name} (${origEmail}). Historical audit logs retained.`,
+      });
+
+      broadcastUpdate('operator_deleted', { opId });
+      return sendJson(res, 200, getAdminBootstrap());
+    }
+
     // Update Admin Console & SLA Settings (W-19 / AD-040, AD-052, AD-065)
     if (pathname === '/api/admin/settings' && method === 'PUT') {
       const body = await parseBody(req);
       const now = new Date().toISOString();
-      const isOperator = String(body.callerRole || 'admin').toLowerCase() === 'operator';
+      const actor = resolveAdminActor(body);
+      const isOperator = actor.role === 'operator';
+      if (isOperator) {
+        return sendJson(res, 403, { error: 'Only an Administrator can modify system console settings.' });
+      }
 
-      if (body.incident_email_recipient !== undefined && String(body.incident_email_recipient).trim() !== '') {
-        const emCheck = validateEmailAddress(body.incident_email_recipient);
-        if (!emCheck.ok) return sendJson(res, 400, { error: `Incident Email Recipient: ${emCheck.error}` });
-        body.incident_email_recipient = emCheck.value;
+      if (body.incident_email_recipient !== undefined) {
+        const rawList = String(body.incident_email_recipient || '')
+          .split(',')
+          .map((e) => e.trim())
+          .filter(Boolean);
+        if (rawList.length === 0) {
+          return sendJson(res, 400, { error: 'At least one Incident Dispatch Email Recipient is required.' });
+        }
+        const validated = [];
+        for (const item of rawList) {
+          const emCheck = validateEmailAddress(item);
+          if (!emCheck.ok) return sendJson(res, 400, { error: `Incident Email Recipient (${item}): ${emCheck.error}` });
+          validated.push(emCheck.value);
+        }
+        body.incident_email_recipient = validated.join(', ');
       }
       if (body.panel_offline_threshold_seconds !== undefined) {
         const thresh = Number(body.panel_offline_threshold_seconds);
@@ -3099,8 +3272,8 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (body.adminName !== undefined && !isOperator) {
-        const nc = validateFullName(body.adminName, 30);
-        if (!nc.ok) return sendJson(res, 400, { error: `Admin Name: ${nc.error}` });
+        const nc = validateCleanLabel(body.adminName, { label: 'Admin Display Name', minLen: 2, maxLen: 40, required: true });
+        if (!nc.ok) return sendJson(res, 400, { error: nc.error });
         db.prepare("UPDATE users SET full_name = ? WHERE role = 'admin' AND id = 1").run(nc.value);
       }
 
@@ -3557,6 +3730,29 @@ setInterval(() => {
             priority: 'high',
             data: { targetScreen: 'FD-13', panelUid: p.panel_uid },
           }).catch(() => {});
+          // Send Panel Offline email to Primary Owner and linked panel members
+          {
+            const ownerR = db.prepare('SELECT email, full_name FROM users WHERE id = ?').get(p.user_id);
+            const memR = db.prepare('SELECT member_email, member_name FROM panel_members WHERE panel_id = ?').all(p.id);
+            const recMap = new Map();
+            if (ownerR && ownerR.email) recMap.set(ownerR.email.toLowerCase(), ownerR.full_name || 'Homeowner');
+            for (const mr of memR) {
+              if (mr.member_email && !recMap.has(mr.member_email.toLowerCase())) {
+                recMap.set(mr.member_email.toLowerCase(), mr.member_name || 'Family Member');
+              }
+            }
+            for (const [em, rName] of recMap.entries()) {
+              sendPanelStatusEmail({
+                to: em,
+                recipientName: rName,
+                panelUid: p.panel_uid,
+                panelName: p.panel_name,
+                city: p.city || 'Lahore',
+                isOnline: false,
+                timestampPkt: formatPKT(offNow),
+              }).catch(() => {});
+            }
+          }
         }
         broadcastUpdate('panel_offline', { panelId: p.id, panelUid: p.panel_uid });
       }

@@ -170,6 +170,20 @@ function initDatabase(forceReset = false) {
       nowIso
     );
   }
+
+  // Archive any legacy Deleted user rows that still occupy their original email (prevents UNIQUE constraint error on re-signup)
+  const legacyDeleted = db
+    .prepare("SELECT id, email FROM users WHERE account_status = 'Deleted' AND email NOT LIKE 'deleted_%'")
+    .all();
+  for (const du of legacyDeleted) {
+    const orig = String(du.email || '').trim().toLowerCase();
+    const archived = `deleted_${du.id}_${Date.now()}_${orig}`;
+    db.prepare('UPDATE users SET deleted_original_email = COALESCE(deleted_original_email, ?), email = ? WHERE id = ?').run(
+      orig,
+      archived,
+      du.id
+    );
+  }
 }
 
 // SYS-11 / US-ADM-20: Permanent, non-editable server-side legal audit logger

@@ -305,8 +305,67 @@ async function sendOperatorWelcomeEmail({ to, fullName = 'Operator', password = 
       text: `Hi ${fullName},\n\nYour Alert Shepherd Operator account is ready.\nURL: https://admin.alertshepherd.com\nEmail: ${to}\nPassword: ${password}\nRole: OPERATOR`,
       html,
     });
+    console.log(`[MAILER] ✓ Sent Operator welcome email to ${to}`);
     return { sent: true };
   } catch (err) {
+    console.error(`[MAILER] ✗ Failed to send Operator welcome email to ${to}:`, err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+async function sendPanelStatusEmail({
+  to,
+  recipientName = 'Homeowner',
+  panelUid = 'ASPNL000001',
+  panelName = 'My Home',
+  city = 'Lahore',
+  isOnline = false,
+  timestampPkt = '',
+}) {
+  const fromName = process.env.EMAIL_FROM_NAME || 'Alert Shepherd';
+  const gmailUser = (process.env.GMAIL_USER || '').trim();
+  if (!isGmailConfigured() || !to || !to.includes('@')) {
+    return { sent: false, reason: 'Gmail not configured or invalid recipient' };
+  }
+  const subject = isOnline
+    ? `🟢 Panel Back Online — ${panelName} (${panelUid})`
+    : `🔴 Panel Offline Alert — ${panelName} (${panelUid})`;
+  const accent = isOnline ? '#16A34A' : '#DC2626';
+  const bg = isOnline ? '#F0FDF4' : '#FEF2F2';
+  const border = isOnline ? '#86EFAC' : '#FCA5A5';
+  const headline = isOnline ? '🟢 Panel Back Online' : '🔴 Panel Disconnected / Offline';
+  const bodyMsg = isOnline
+    ? `Your Alert Shepherd panel <strong>${panelName} (${panelUid})</strong> has reconnected to Wi-Fi and 24/7 monitoring is active again.`
+    : `Your Alert Shepherd panel <strong>${panelName} (${panelUid})</strong> lost power or Wi-Fi connection. Please check the panel power supply and home Wi-Fi router immediately.`;
+
+  const html = `
+    <div style="font-family: Inter, -apple-system, Segoe UI, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: ${bg}; border-radius: 16px;">
+      <div style="background: #FFFFFF; border: 2px solid ${accent}; border-radius: 16px; padding: 26px;">
+        <h2 style="margin: 0 0 10px; color: ${accent}; font-size: 20px; font-weight: 900;">${headline}</h2>
+        <p style="margin: 0 0 14px; color: #334155; font-size: 14px; line-height: 1.5;">
+          Hi <strong>${recipientName}</strong>,<br/>${bodyMsg}
+        </p>
+        <div style="background: ${bg}; border: 1.5px solid ${border}; border-radius: 12px; padding: 14px; font-size: 13.5px; color: #1E293B; line-height: 1.6;">
+          <strong>Panel:</strong> ${panelName} (${panelUid}) • ${city}<br/>
+          <strong>Status:</strong> ${isOnline ? 'Online (Working)' : 'Offline (No Heartbeat)'}<br/>
+          ${timestampPkt ? `<strong>Time (PKT):</strong> ${timestampPkt}` : ''}
+        </div>
+      </div>
+    </div>
+  `;
+  try {
+    const transporter = getTransporter();
+    await transporter.sendMail({
+      from: `"${fromName}" <${gmailUser}>`,
+      to,
+      subject,
+      text: `${headline}\nPanel: ${panelName} (${panelUid}) - ${city}\nStatus: ${isOnline ? 'Online' : 'Offline'}\nTime: ${timestampPkt}`,
+      html,
+    });
+    console.log(`[MAILER] ✓ Sent Panel ${isOnline ? 'Online' : 'Offline'} email to ${to} (${panelUid})`);
+    return { sent: true };
+  } catch (err) {
+    console.error(`[MAILER] ✗ Failed to send Panel ${isOnline ? 'Online' : 'Offline'} email to ${to}:`, err.message);
     return { sent: false, reason: err.message };
   }
 }
@@ -318,4 +377,5 @@ module.exports = {
   sendPanelInviteEmail,
   sendFireAlarmEmail,
   sendOperatorWelcomeEmail,
+  sendPanelStatusEmail,
 };

@@ -526,7 +526,40 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       if (recentlySilenced) {
         return { ok: true, skippedDuplicateAfterSilence: true };
       }
-      db.prepare('UPDATE incidents SET siren_silenced = ? WHERE id = ?').run(sirenActive ? 0 : 1, incident.id);
+      const wasSilenced = Boolean(incident.siren_silenced);
+      // Refresh raised_at to current trigger timestamp so Mobile Red Alert Screen (FD-29) always displays exact current PKT time (UA-074)
+      db.prepare('UPDATE incidents SET siren_silenced = ?, raised_at = ? WHERE id = ?').run(sirenActive ? 0 : 1, now, incident.id);
+      incident.raised_at = now;
+      if (wasSilenced) {
+        db.prepare(`
+          INSERT INTO incident_timeline (incident_id, actor, event_type, description, tone, created_at)
+          VALUES (?, 'RF Panel Gateway', 'alarm_raised', ?, 'danger', ?)
+        `).run(incident.id, `ALARM RE-TRIGGERED: ${floorName} • ${sensorName} (Addr ${formatHexPrefixed(hex)})`, now);
+        // Send fresh Fire Alarm email on new trigger after previous silence
+        const ownerRow = db.prepare('SELECT email, full_name FROM users WHERE id = ?').get(panel.user_id);
+        const memberRows = db.prepare('SELECT member_email, member_name FROM panel_members WHERE panel_id = ?').all(panel.id);
+        const recipients = new Map();
+        if (ownerRow && ownerRow.email) recipients.set(ownerRow.email.toLowerCase(), ownerRow.full_name || 'Homeowner');
+        for (const mr of memberRows) {
+          if (mr.member_email && !recipients.has(mr.member_email.toLowerCase())) {
+            recipients.set(mr.member_email.toLowerCase(), mr.member_name || 'Family Member');
+          }
+        }
+        for (const [emailAddr, recName] of recipients.entries()) {
+          sendFireAlarmEmail({
+            to: emailAddr,
+            recipientName: recName,
+            incidentCode: incident.incident_code,
+            panelUid: panel.panel_uid,
+            panelName: panel.panel_name,
+            city: panel.city || 'Lahore',
+            floorName,
+            sensorName,
+            sensorAddress: formatHexPrefixed(hex),
+            timestampPkt: formatPKT(now),
+          }).catch(() => {});
+        }
+      }
     }
 
     if (incident) {
