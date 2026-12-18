@@ -3086,7 +3086,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/admin/operators' && method === 'POST') {
       const body = await parseBody(req);
-      const { fullName, email, password, role = 'operator' } = body;
+      const { fullName, email, password, phone = '', role = 'operator' } = body;
       const actor = resolveAdminActor(body);
       if (actor.role !== 'admin') {
         return sendJson(res, 403, { error: 'Only an Administrator can create Operator accounts.' });
@@ -3097,6 +3097,12 @@ const server = http.createServer(async (req, res) => {
       if (!emailCheck.ok) return sendJson(res, 400, { error: emailCheck.error });
       const passCheck = validatePasswordRule(password);
       if (!passCheck.ok) return sendJson(res, 400, { error: passCheck.error });
+      let cleanPhone = '';
+      if (String(phone || '').trim()) {
+        const phoneCheck = validatePakistaniPhone(phone, false);
+        if (!phoneCheck.ok) return sendJson(res, 400, { error: phoneCheck.error });
+        cleanPhone = phoneCheck.value;
+      }
 
       const cleanEmail = emailCheck.value;
       const exists = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND account_status != 'Deleted'").get(cleanEmail);
@@ -3113,9 +3119,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       db.prepare(`
-        INSERT INTO users (full_name, email, password_hash, role, location_name, account_status, verified, shift_label, created_at)
-        VALUES (?, ?, ?, ?, 'Central Monitoring HQ', 'Active', 1, '', ?)
-      `).run(nameCheck.value, cleanEmail, passCheck.value, role === 'supervisor' ? 'supervisor' : 'operator', new Date().toISOString());
+        INSERT INTO users (full_name, email, primary_phone, password_hash, role, location_name, account_status, verified, shift_label, created_at)
+        VALUES (?, ?, ?, ?, ?, 'Central Monitoring HQ', 'Active', 1, '', ?)
+      `).run(nameCheck.value, cleanEmail, cleanPhone, passCheck.value, role === 'supervisor' ? 'supervisor' : 'operator', new Date().toISOString());
 
       const mailRes = await sendOperatorWelcomeEmail({
         to: cleanEmail,
@@ -3183,6 +3189,17 @@ const server = http.createServer(async (req, res) => {
         .get(cleanEmail, opId);
       if (dup) return sendJson(res, 409, { error: 'Another account with this email already exists.' });
 
+      let nextPhone = op.primary_phone || '';
+      if (body.phone !== undefined) {
+        if (String(body.phone || '').trim()) {
+          const phoneCheck = validatePakistaniPhone(body.phone, false);
+          if (!phoneCheck.ok) return sendJson(res, 400, { error: phoneCheck.error });
+          nextPhone = phoneCheck.value;
+        } else {
+          nextPhone = '';
+        }
+      }
+
       let nextPassword = op.password_hash;
       if (body.password && String(body.password).length > 0) {
         const passCheck = validatePasswordRule(body.password);
@@ -3190,9 +3207,10 @@ const server = http.createServer(async (req, res) => {
         nextPassword = passCheck.value;
       }
 
-      db.prepare('UPDATE users SET full_name = ?, email = ?, password_hash = ?, updated_at = ? WHERE id = ?').run(
+      db.prepare('UPDATE users SET full_name = ?, email = ?, primary_phone = ?, password_hash = ?, updated_at = ? WHERE id = ?').run(
         nameCheck.value,
         cleanEmail,
+        nextPhone,
         nextPassword,
         new Date().toISOString(),
         opId
@@ -3202,7 +3220,7 @@ const server = http.createServer(async (req, res) => {
         actorName: actor.name,
         actorRole: 'Admin',
         actionType: 'OPERATOR_UPDATED',
-        details: `Updated operator #${opId}: ${nameCheck.value} (${cleanEmail}).`,
+        details: `Updated operator #${opId}: ${nameCheck.value} (${cleanEmail}${nextPhone ? ', ' + nextPhone : ''}).`,
       });
 
       broadcastUpdate('operator_updated', { opId });
