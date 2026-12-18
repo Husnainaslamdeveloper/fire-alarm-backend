@@ -119,6 +119,21 @@ function initDatabase(forceReset = false) {
     db.exec("UPDATE panel_members SET access_role = 'guest' WHERE access_role = 'secondary'");
   } catch {}
 
+  // Migrate legacy dummy admin@smartfire.pk & dispatch@smartfire.pk defaults to real alertshepherd@gmail.com
+  try {
+    const dummyAdmin = db.prepare("SELECT id FROM users WHERE id = 1 AND LOWER(email) = 'admin@smartfire.pk'").get();
+    if (dummyAdmin) {
+      const collision = db.prepare("SELECT id FROM users WHERE LOWER(email) = 'alertshepherd@gmail.com' AND id != 1").get();
+      if (!collision) {
+        db.prepare("UPDATE users SET email = 'alertshepherd@gmail.com' WHERE id = 1").run();
+        console.log('[SQL] Migrated Primary Admin email from dummy admin@smartfire.pk -> alertshepherd@gmail.com');
+      }
+    }
+    db.prepare(
+      "UPDATE admin_settings SET setting_value = 'alertshepherd@gmail.com' WHERE setting_key = 'incident_email_recipient' AND LOWER(setting_value) LIKE '%smartfire.pk%'"
+    ).run();
+  } catch {}
+
   const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get();
   if (!countRow || countRow.cnt === 0) {
     const seedSql = fs.readFileSync(SEED_PATH, 'utf8');

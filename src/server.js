@@ -3294,6 +3294,17 @@ const server = http.createServer(async (req, res) => {
         if (!nc.ok) return sendJson(res, 400, { error: nc.error });
         db.prepare("UPDATE users SET full_name = ? WHERE role = 'admin' AND id = 1").run(nc.value);
       }
+      if (body.adminEmail !== undefined && !isOperator) {
+        const emCheck = validateEmailAddress(body.adminEmail);
+        if (!emCheck.ok) return sendJson(res, 400, { error: `Admin Email: ${emCheck.error}` });
+        const dupAdmin = db
+          .prepare("SELECT id FROM users WHERE LOWER(email) = ? AND id != 1 AND account_status != 'Deleted'")
+          .get(emCheck.value);
+        if (dupAdmin) {
+          return sendJson(res, 409, { error: 'Another active account already uses this email address.' });
+        }
+        db.prepare("UPDATE users SET email = ?, updated_at = ? WHERE role = 'admin' AND id = 1").run(emCheck.value, now);
+      }
 
       const allowedKeys = [
         'sla_confirm_fire_seconds',
@@ -3321,7 +3332,8 @@ const server = http.createServer(async (req, res) => {
       });
 
       broadcastUpdate('admin_settings_updated', {});
-      return sendJson(res, 200, getAdminBootstrap());
+      const updatedAdmin = db.prepare("SELECT id, full_name, email, role, account_status FROM users WHERE id = 1").get();
+      return sendJson(res, 200, { ...getAdminBootstrap(), updatedAdmin });
     }
 
     // ========================================================================
