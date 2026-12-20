@@ -329,10 +329,13 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       timestamp: Math.floor(Date.now() / 1000),
     };
 
+    const floorLabel = floor ? floor.floor_name : 'Unassigned Floor';
+    const sensorSummary = `${enriched.device_type_label} (${enriched.sensor_uid} • Addr ${eventPayload.sensor_address})`;
+
     createAdminNotification({
       category: 'system',
       title: `Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
-      body: `RF Sensor ${eventPayload.sensor_address} paired on ${panel.panel_uid} (Battery ${enriched.battery_percent}%).`,
+      body: `${sensorSummary} paired on ${panel.panel_name} (${panel.panel_uid}) • Floor: ${floorLabel} • Battery: ${enriched.battery_percent}%.`,
       panelId: panel.id,
       targetScreen: 'W-13',
     });
@@ -341,20 +344,31 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       createNotificationsForPanelMembers(panel.id, {
         panelUid: panel.panel_uid,
         eventType: 'sensor_paired',
-        title: `New Sensor Paired — ${panel.panel_name}`,
-        body: `Sensor ${eventPayload.sensor_address} paired (Battery ${enriched.battery_percent}%). Tap to assign Floor & Name.`,
+        title: `Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
+        body: `${sensorSummary} paired on ${panel.panel_name} (${panel.panel_uid}) • Floor: ${floorLabel} • Battery: ${enriched.battery_percent}%.`,
         tone: 'safe',
         targetScreen: 'FD-23',
-        meta: { sensorId: sensorRow.id, panelId: panel.id, panelUid: panel.panel_uid },
+        meta: {
+          sensorId: sensorRow.id,
+          sensorUid: enriched.sensor_uid,
+          sensorName: enriched.display_name,
+          deviceType: enriched.device_type || 'smoke',
+          floorName: floorLabel,
+          batteryPercent: enriched.battery_percent,
+          panelId: panel.id,
+          panelUid: panel.panel_uid,
+          panelName: panel.panel_name,
+        },
       });
       pushToPanelMembers(panel.id, eventPayload);
       sendPushToPanelMembers(panel.id, {
-        title: `✅ New Sensor Paired — ${panel.panel_name}`,
-        body: `Sensor ${eventPayload.sensor_address} paired (Battery ${enriched.battery_percent}%). Tap to assign Floor & Name.`,
+        title: `✅ Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
+        body: `${sensorSummary} • Floor: ${floorLabel} • Battery: ${enriched.battery_percent}%`,
         channelId: 'panel-status',
         data: {
           targetScreen: 'FD-23',
           sensorId: sensorRow.id,
+          panelId: panel.id,
           panelUid: panel.panel_uid,
         },
       }).catch(() => {});

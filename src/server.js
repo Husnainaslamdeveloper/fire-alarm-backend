@@ -2469,11 +2469,33 @@ const server = http.createServer(async (req, res) => {
         details: `${newSensor.device_type_label} (${newSensor.display_name} • ${newSensor.sensor_uid}) paired on ${targetFloor ? targetFloor.floor_name : '1st Floor'} • Battery ${initialPct}%.`,
       });
 
+      const pairedFloorLabel = targetFloor ? targetFloor.floor_name : '1st Floor';
+      const pairNotifBody = `${newSensor.device_type_label} (${newSensor.sensor_uid} • Addr 0x${newSensor.hex_address}) paired on ${panel.panel_name} (${panel.panel_uid}) • Floor: ${pairedFloorLabel} • Battery: ${initialPct}%.`;
+      createNotificationsForPanelMembers(panel.id, {
+        panelUid: panel.panel_uid,
+        eventType: 'sensor_paired',
+        title: `Sensor Paired — ${newSensor.display_name} (${panel.panel_name})`,
+        body: pairNotifBody,
+        tone: 'safe',
+        targetScreen: 'FD-25',
+        meta: {
+          sensorId: newSensor.id,
+          sensorUid: newSensor.sensor_uid,
+          sensorName: newSensor.display_name,
+          deviceType: normType,
+          floorName: pairedFloorLabel,
+          batteryPercent: initialPct,
+          panelId: panel.id,
+          panelUid: panel.panel_uid,
+          panelName: panel.panel_name,
+        },
+      });
+
       notifyPanelPrimaryOwner({
         panelId: panel.id,
         actorUserId: Number(userId),
         actionTitle: 'New Sensor / Device Added to Panel',
-        targetDetails: `${newSensor.display_name} (${newSensor.device_type_label}) • Combined ID: ${newSensor.sensor_uid} • Floor: ${targetFloor ? targetFloor.floor_name : '1st Floor'}`,
+        targetDetails: `${newSensor.display_name} (${newSensor.device_type_label}) • Combined ID: ${newSensor.sensor_uid} • Floor: ${pairedFloorLabel}`,
       });
 
       broadcastUpdate('sensor_paired', { sensor: newSensor });
@@ -2515,6 +2537,13 @@ const server = http.createServer(async (req, res) => {
           if (targetFloor) nextFloorId = targetFloor.id;
         }
 
+        const prevEnriched = enrichSensor(sensor);
+        const prevFloorRow = sensor.floor_id
+          ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensor.floor_id)
+          : null;
+        const prevFloorName = prevFloorRow ? prevFloorRow.floor_name : 'Unassigned Floor';
+        const wasUnnamed = !sensor.room_name || !String(sensor.room_name).trim();
+
         const rawType = deviceType ? String(deviceType).toLowerCase() : (sensor.device_type || 'smoke');
         const normType = rawType.includes('call') ? 'call' : rawType.includes('gas') ? 'gas' : 'smoke';
 
@@ -2523,29 +2552,84 @@ const server = http.createServer(async (req, res) => {
 
         const updatedEnriched = enrichSensor(db.prepare('SELECT * FROM sensors WHERE id = ?').get(sensorId));
         const flRow = nextFloorId ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(nextFloorId) : null;
+        const nextFloorName = flRow ? flRow.floor_name : 'Unassigned Floor';
         const pRow = db.prepare('SELECT panel_uid, panel_name FROM panels WHERE id = ?').get(sensor.panel_id);
+        const panelNameLabel = pRow ? pRow.panel_name : 'Panel';
+        const panelUidLabel = pRow ? pRow.panel_uid : '—';
         const actorUser = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(userId));
+
+        // Build explicit summary of what changed during edit
+        const changes = [];
+        if (wasUnnamed) {
+          changes.push(`Name set to "${updatedEnriched.display_name}"`);
+        } else if (prevEnriched.display_name !== updatedEnriched.display_name) {
+          changes.push(`Name: "${prevEnriched.display_name}" → "${updatedEnriched.display_name}"`);
+        }
+        if (prevFloorName !== nextFloorName) {
+          changes.push(`Floor: ${prevFloorName} → ${nextFloorName}`);
+        }
+        if (prevEnriched.device_type_label !== updatedEnriched.device_type_label) {
+          changes.push(`Type: ${prevEnriched.device_type_label} → ${updatedEnriched.device_type_label}`);
+        }
+        const changeSummary = changes.length > 0 ? changes.join(', ') : 'Device configuration saved';
 
         writeAuditLog({
           actorName: actorUser ? actorUser.full_name : 'Homeowner',
           actorRole: 'Homeowner',
           actionType: 'SENSOR_CONFIGURED',
-          panelUid: pRow ? pRow.panel_uid : '—',
-          details: `${actorUser ? actorUser.full_name : 'Homeowner'} saved device "${updatedEnriched.display_name}" (${updatedEnriched.device_type_label}, ${updatedEnriched.sensor_uid}) on ${flRow ? flRow.floor_name : 'Unassigned Floor'}.`,
+          panelUid: panelUidLabel,
+          details: `${actorUser ? actorUser.full_name : 'Homeowner'} saved device "${updatedEnriched.display_name}" (${updatedEnriched.device_type_label}, ${updatedEnriched.sensor_uid}) on ${nextFloorName}. (${changeSummary})`,
         });
         createAdminNotification({
           category: 'system',
-          title: `Sensor Updated — ${updatedEnriched.display_name}`,
-          body: `${updatedEnriched.device_type_label} (${updatedEnriched.sensor_uid}) updated on ${pRow ? pRow.panel_name : 'Panel'} (${flRow ? flRow.floor_name : 'Unassigned'}).`,
+          title: `${wasUnnamed ? 'Sensor Configured' : 'Sensor Updated'} — ${updatedEnriched.display_name} (${panelUidLabel})`,
+          body: `${updatedEnriched.device_type_label} (${updatedEnriched.sensor_uid}) on ${panelNameLabel} (${panelUidLabel}) • Floor: ${nextFloorName} • ${changeSummary}.`,
           panelId: sensor.panel_id,
           targetScreen: 'W-13',
         });
+
+        // Always create a complete, detailed notification for the panel's Mobile App users (Issue #3)
+        const notifTitle = wasUnnamed
+          ? `Sensor Paired & Named — ${updatedEnriched.display_name}`
+          : `Sensor Updated — ${updatedEnriched.display_name}`;
+        const notifBody = `${updatedEnriched.device_type_label} (${updatedEnriched.sensor_uid} • Addr 0x${updatedEnriched.hex_address}) on ${panelNameLabel} (${panelUidLabel}) • Floor: ${nextFloorName} • Battery: ${updatedEnriched.battery_percent}% • ${changeSummary}.`;
+        createNotificationsForPanelMembers(sensor.panel_id, {
+          panelUid: panelUidLabel,
+          eventType: wasUnnamed ? 'sensor_paired' : 'sensor_edited',
+          title: notifTitle,
+          body: notifBody,
+          tone: wasUnnamed ? 'safe' : 'info',
+          targetScreen: 'FD-25',
+          meta: {
+            sensorId: sensorId,
+            sensorUid: updatedEnriched.sensor_uid,
+            sensorName: updatedEnriched.display_name,
+            deviceType: normType,
+            floorName: nextFloorName,
+            batteryPercent: updatedEnriched.battery_percent,
+            panelId: sensor.panel_id,
+            panelUid: panelUidLabel,
+            panelName: panelNameLabel,
+            changes: changeSummary,
+          },
+        });
+        sendPushToPanelMembers(sensor.panel_id, {
+          title: `${wasUnnamed ? '✅' : '✏️'} ${notifTitle}`,
+          body: notifBody,
+          channelId: 'panel-status',
+          data: {
+            targetScreen: 'FD-25',
+            sensorId: sensorId,
+            panelId: sensor.panel_id,
+            panelUid: panelUidLabel,
+          },
+        }).catch(() => {});
 
         notifyPanelPrimaryOwner({
           panelId: sensor.panel_id,
           actorUserId: Number(userId),
           actionTitle: 'Sensor / Device Edited on Panel',
-          targetDetails: `${updatedEnriched.display_name} (${updatedEnriched.device_type_label}) • Combined ID: ${updatedEnriched.sensor_uid} • Floor: ${flRow ? flRow.floor_name : '1st Floor'}`,
+          targetDetails: `${updatedEnriched.display_name} (${updatedEnriched.device_type_label}) • Combined ID: ${updatedEnriched.sensor_uid} • Floor: ${nextFloorName} • ${changeSummary}`,
         });
 
         broadcastUpdate('sensor_updated', { sensorId });
