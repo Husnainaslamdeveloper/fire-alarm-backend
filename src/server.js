@@ -60,8 +60,39 @@ const PORT = process.env.PORT || 4000;
 const sseClients = new Set();
 // Active 60-second hardware sensor pairing windows: panelId -> expiresAt timestamp
 const activePairingWindows = new Map();
-// Pending HTTP command queue for event-driven / heartbeat ESP32 panels: panelId -> 'ENTER_PAIRING_MODE' | 'SILENCE_SIREN' | 'RUN_SELF_TEST'
+// Pending HTTP command queue for event-driven / heartbeat ESP32 panels:
+// panelId -> 'ENTER_PAIRING_MODE' | 'SILENCE_SIREN' | 'RUN_SELF_TEST' | 'EXIT_PAIRING_MODE' | 'EXIT_TEST_MODE' | 'FACTORY_RESET_PANEL' | { cmd: 'UNPAIR_SENSOR', sensor_address: '0x01' }
 const pendingPanelCommands = new Map();
+
+function getForeignBlockedSensorsCsv(panelId) {
+  try {
+    const rows = db.prepare(`
+      SELECT p.main_address, s.hex_address
+      FROM sensors s
+      JOIN panels p ON p.id = s.panel_id
+      WHERE p.id != ?
+        AND p.user_id IS NOT NULL
+        AND p.status != 'Deleted'
+        AND s.room_name IS NOT NULL
+        AND TRIM(s.room_name) != ''
+    `).all(panelId);
+    const seen = new Set();
+    const pairs = [];
+    for (const r of rows) {
+      const mHex = String(r.main_address || '').replace(/^0x/i, '').trim().toUpperCase().padStart(2, '0');
+      const dHex = String(r.hex_address || '').replace(/^0x/i, '').trim().toUpperCase().padStart(2, '0');
+      if (!/^[0-9A-F]{2}$/.test(mHex) || !/^[0-9A-F]{2}$/.test(dHex)) continue;
+      const key = `${mHex}:${dHex}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        pairs.push(key);
+      }
+    }
+    return pairs.slice(0, 64).join(',');
+  } catch {
+    return '';
+  }
+}
 // Track when an unlinked panel was last announced over WebSocket (prevents 15s banner spam)
 const unlinkedPanelAnnouncedAt = new Map();
 // Suppress auto-detect banner briefly after user manually removes a panel
@@ -262,9 +293,9 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
 
   const panels = rawPanels.map((p) => {
     const floorCount = db.prepare('SELECT COUNT(*) AS cnt FROM floors WHERE panel_id = ?').get(p.id).cnt;
-    const sensorCount = db.prepare('SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ?').get(p.id).cnt;
-    const offlineSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND status = 'Offline'").get(p.id).cnt;
-    const alarmSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND status = 'In Alarm'").get(p.id).cnt;
+    const sensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND room_name IS NOT NULL AND TRIM(room_name) != ''").get(p.id).cnt;
+    const offlineSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND room_name IS NOT NULL AND TRIM(room_name) != '' AND status = 'Offline'").get(p.id).cnt;
+    const alarmSensorCount = db.prepare("SELECT COUNT(*) AS cnt FROM sensors WHERE panel_id = ? AND room_name IS NOT NULL AND TRIM(room_name) != '' AND status = 'In Alarm'").get(p.id).cnt;
     const myRole = getUserRoleForPanel(p.id, user.id) || (Number(p.user_id) === Number(user.id) ? 'primary' : 'guest');
     const normRole = myRole === 'primary' ? 'primary' : 'guest';
     const primaryOwner = p.user_id ? db.prepare('SELECT id, full_name, email, primary_phone FROM users WHERE id = ?').get(p.user_id) : null;
@@ -297,38 +328,50 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
 
   let floors = [];
   let sensors = [];
+  let allFloors = [];
+  let allSensors = [];
   let panelMembers = [];
   let activeIncident = null;
   let recentClearedIncident = null;
 
-  if (activePanel) {
-    const rawFloors = db.prepare('SELECT * FROM floors WHERE panel_id = ? ORDER BY sort_order ASC, id ASC').all(activePanel.id);
-    const rawSensors = db
+  // Build per-panel scoped floors & sensors across all panels of this user
+  // so switching between panels in Mobile App NEVER flashes stale data from the previous panel (Issue #5)
+  for (const p of panels) {
+    const pFloors = db.prepare('SELECT * FROM floors WHERE panel_id = ? ORDER BY sort_order ASC, id ASC').all(p.id);
+    const pSensors = db
       .prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC')
-      .all(activePanel.id)
-      .map((s) => enrichSensor(s, activePanel.panel_uid));
+      .all(p.id)
+      .map((s) => enrichSensor(s, p.panel_uid));
 
-    floors = rawFloors.map((f) => {
-      const flSensors = rawSensors.filter((s) => s.floor_id === f.id);
-      const hasOffline = flSensors.some((s) => s.status === 'Offline');
-      const hasAlarm = flSensors.some((s) => s.status === 'In Alarm');
+    const enrichedPFloors = pFloors.map((f) => {
+      const flSensors = pSensors.filter((s) => s.floor_id === f.id && s.room_name && String(s.room_name).trim());
       return {
         ...f,
         sensor_count: flSensors.length,
         offline_count: flSensors.filter((s) => s.status === 'Offline').length,
-        has_offline: hasOffline,
-        has_alarm: hasAlarm,
+        has_offline: flSensors.some((s) => s.status === 'Offline'),
+        has_alarm: flSensors.some((s) => s.status === 'In Alarm'),
         sensors: flSensors,
       };
     });
-
-    sensors = rawSensors.map((s) => {
-      const fl = rawFloors.find((f) => f.id === s.floor_id);
+    const enrichedPSensors = pSensors.map((s) => {
+      const fl = pFloors.find((f) => f.id === s.floor_id);
       return {
         ...s,
         floor_name: fl ? fl.floor_name : 'Unassigned Floor',
       };
     });
+
+    allFloors.push(...enrichedPFloors);
+    allSensors.push(...enrichedPSensors);
+
+    if (activePanel && Number(p.id) === Number(activePanel.id)) {
+      floors = enrichedPFloors;
+      sensors = enrichedPSensors;
+    }
+  }
+
+  if (activePanel) {
 
     panelMembers = db
       .prepare(`
@@ -436,6 +479,8 @@ function getHomeownerBootstrap(userId = 2, requestedPanelId = null) {
     panelMembers,
     floors,
     sensors,
+    allFloors,
+    allSensors,
     activeIncident,
     recentClearedIncident,
     history,
@@ -451,7 +496,10 @@ function getAdminBootstrap() {
   const allPanels = db.prepare('SELECT * FROM panels WHERE user_id IS NOT NULL ORDER BY id ASC').all().map((p) => {
     const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(p.user_id);
     const floors = db.prepare('SELECT * FROM floors WHERE panel_id = ? ORDER BY sort_order ASC').all(p.id);
-    const sensors = db.prepare('SELECT * FROM sensors WHERE panel_id = ? ORDER BY hex_address ASC').all(p.id).map((s) => {
+    const sensors = db
+      .prepare("SELECT * FROM sensors WHERE panel_id = ? AND room_name IS NOT NULL AND TRIM(room_name) != '' ORDER BY hex_address ASC")
+      .all(p.id)
+      .map((s) => {
       const fl = floors.find((f) => f.id === s.floor_id);
       return {
         ...enrichSensor(s, p.panel_uid),
@@ -1437,7 +1485,17 @@ const server = http.createServer(async (req, res) => {
           notFound: true,
         });
       }
-      if (existing.user_id && userId && existing.user_id !== Number(userId) && existing.status !== 'Deleted') {
+      if (existing.user_id && existing.status !== 'Deleted') {
+        const isOwnPanel =
+          (userId && Number(existing.user_id) === Number(userId)) ||
+          Boolean(userId && db.prepare('SELECT id FROM panel_members WHERE panel_id = ? AND user_id = ?').get(existing.id, Number(userId)));
+        if (isOwnPanel) {
+          return sendJson(res, 409, {
+            error: `Panel "${cleanUid}" is already added to your account.`,
+            alreadyAdded: true,
+            alreadyRegistered: true,
+          });
+        }
         return sendJson(res, 409, {
           error: `Panel "${cleanUid}" is already linked to another homeowner account. Ask the Primary Owner to add your email under Users & Access.`,
           alreadyRegistered: true,
@@ -1502,7 +1560,17 @@ const server = http.createServer(async (req, res) => {
           notFound: true,
         });
       }
-      if (panel.user_id && panel.user_id !== Number(userId) && panel.status !== 'Deleted') {
+      if (panel.user_id && panel.status !== 'Deleted') {
+        const isOwnPanel =
+          Number(panel.user_id) === Number(userId) ||
+          Boolean(db.prepare('SELECT id FROM panel_members WHERE panel_id = ? AND user_id = ?').get(panel.id, Number(userId)));
+        if (isOwnPanel) {
+          return sendJson(res, 409, {
+            error: `Panel ${cleanUid} is already added to your account.`,
+            alreadyAdded: true,
+            alreadyRegistered: true,
+          });
+        }
         return sendJson(res, 409, {
           error: `Panel ${cleanUid} is already registered to another homeowner account.`,
           alreadyRegistered: true,
@@ -1972,7 +2040,13 @@ const server = http.createServer(async (req, res) => {
       const ev = String(body.event || 'HEARTBEAT').toUpperCase();
       const wasOffline = panel.status === 'Offline';
       const pairingActive = activePairingWindows.has(panel.id) && activePairingWindows.get(panel.id) > Date.now();
-      let nextCmd = pendingPanelCommands.get(panel.id) || 'NORMAL_MODE';
+      const rawPendingCmd = pendingPanelCommands.get(panel.id);
+      const nextCmd = typeof rawPendingCmd === 'object' && rawPendingCmd !== null
+        ? String(rawPendingCmd.cmd || 'NORMAL_MODE')
+        : (rawPendingCmd || 'NORMAL_MODE');
+      const nextCmdSensorAddress = typeof rawPendingCmd === 'object' && rawPendingCmd !== null
+        ? String(rawPendingCmd.sensor_address || '')
+        : '';
 
       // Broadcast real-time discovery notification ONLY when an UNLINKED hardware panel first boots/connects
       // or explicitly enters PAIRING_MODE_ACTIVE (prevents spamming every 15s and respects manual removal)
@@ -2056,15 +2130,76 @@ const server = http.createServer(async (req, res) => {
 
       if (ev === 'SENSOR_PAIRED' && wsBridge) {
         const result = wsBridge.handleSensorPairedEvent(panel, body);
-        if (!result.ok) return sendJson(res, 400, result);
         activePairingWindows.delete(panel.id);
         pendingPanelCommands.delete(panel.id);
+        if (!result.ok) {
+          if (result.rejected) {
+            return sendJson(res, 200, {
+              ok: false,
+              rejected: true,
+              reason: result.reason,
+              error: result.error,
+              pending_cmd: result.unpair_address ? 'UNPAIR_SENSOR' : 'EXIT_PAIRING_MODE',
+              sensor_address: result.unpair_address || '',
+            });
+          }
+          return sendJson(res, 400, result);
+        }
         return sendJson(res, 200, { ok: true, ...result.eventPayload, pending_cmd: 'EXIT_PAIRING_MODE' });
+      }
+      if (ev === 'SENSOR_PAIR_REJECTED' && wsBridge) {
+        activePairingWindows.delete(panel.id);
+        pendingPanelCommands.delete(panel.id);
+        wsBridge.confirmPanelListening(panel.id, false);
+        const reason = String(body.reason || 'ALREADY_PAIRED_OTHER_PANEL').toUpperCase();
+        const prevMainHex = String(body.previous_main_address || '').trim().replace(/^0x/i, '').toUpperCase().padStart(2, '0');
+        const prevDevHex = String(body.previous_address || body.sensor_address || '').trim().replace(/^0x/i, '').toUpperCase().padStart(2, '0');
+        let message = 'This sensor is already paired and cannot be added again.';
+        if (reason === 'ALREADY_PAIRED_THIS_PANEL') {
+          message = 'This sensor is already paired to this panel.';
+        } else if (/^[0-9A-F]{2}$/.test(prevMainHex) && /^[0-9A-F]{2}$/.test(prevDevHex)) {
+          const otherPanel = db.prepare(`
+            SELECT p.panel_name, p.panel_uid, s.room_name
+            FROM sensors s
+            JOIN panels p ON p.id = s.panel_id
+            WHERE p.id != ?
+              AND p.user_id IS NOT NULL
+              AND p.status != 'Deleted'
+              AND UPPER(REPLACE(COALESCE(p.main_address, ''), '0x', '')) = ?
+              AND UPPER(s.hex_address) = ?
+              AND s.room_name IS NOT NULL AND TRIM(s.room_name) != ''
+            LIMIT 1
+          `).get(panel.id, prevMainHex, prevDevHex);
+          if (otherPanel) {
+            message = `This sensor is already paired to "${otherPanel.panel_name}" (${otherPanel.panel_uid}). Remove or factory-reset it from that panel first.`;
+          } else {
+            message = 'This sensor is already paired to another panel. Remove or factory-reset it from that panel first.';
+          }
+        }
+        wsBridge.pushToPanelMembers(panel.id, {
+          event: 'SENSOR_PAIR_REJECTED',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          reason,
+          message,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+        console.log(`[${formatPKT(nowIso)}] ⛔ SENSOR_PAIR_REJECTED | Panel: ${panel.panel_uid} | Reason: ${reason}`);
+        return sendJson(res, 200, { ok: true, rejected: true, reason, message, pending_cmd: 'EXIT_PAIRING_MODE' });
       }
       if (ev === 'ALARM_TRIGGERED' && wsBridge) {
         const result = wsBridge.handleAlarmTriggeredEvent(panel, body);
         activePairingWindows.delete(panel.id);
-        return sendJson(res, 200, { ok: true, ...result.eventPayload, pending_cmd: nextCmd });
+        if (result && result.ignored && result.unpair_address) {
+          return sendJson(res, 200, {
+            ok: true,
+            ignored: true,
+            reason: result.reason,
+            pending_cmd: 'UNPAIR_SENSOR',
+            sensor_address: result.unpair_address,
+          });
+        }
+        return sendJson(res, 200, { ok: true, ...(result.eventPayload || {}), pending_cmd: nextCmd });
       }
       if (ev === 'SELF_TEST_RESULT' && wsBridge) {
         pendingPanelCommands.delete(panel.id);
@@ -2152,6 +2287,14 @@ const server = http.createServer(async (req, res) => {
         }
         db.prepare("UPDATE panels SET status = 'Working', last_seen_at = ? WHERE id = ?").run(nowIso, panel.id);
         db.prepare("UPDATE sensors SET status = 'Online', last_updated_at = ? WHERE panel_id = ? AND status = 'In Alarm'").run(nowIso, panel.id);
+        createAdminNotification({
+          category: 'incident',
+          title: `Siren Silenced on Physical Panel — ${panel.panel_name}`,
+          body: `${openInc ? `Alarm ${openInc.incident_code} on ` : ''}${panel.panel_name} (${panel.panel_uid}) was silenced via Physical Panel Reset Button at ${formatPKT(nowIso)}.`,
+          incidentId: openInc ? openInc.id : null,
+          panelId: panel.id,
+          targetScreen: openInc ? 'W-09' : 'W-13',
+        });
         const silencePayload = {
           event: 'SIREN_SILENCED',
           panel_id: panel.panel_uid,
@@ -2195,27 +2338,39 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Consume delivered one-shot commands immediately so panel NEVER loops back into Pairing / Test / Silence / Reset twice
+      let blockedSensorsCsv = '';
+      if (nextCmd === 'ENTER_PAIRING_MODE') {
+        blockedSensorsCsv = getForeignBlockedSensorsCsv(panel.id);
+      }
       if (
         nextCmd === 'ENTER_PAIRING_MODE' ||
         nextCmd === 'EXIT_PAIRING_MODE' ||
         nextCmd === 'SILENCE_SIREN' ||
         nextCmd === 'RUN_SELF_TEST' ||
         nextCmd === 'EXIT_TEST_MODE' ||
-        nextCmd === 'FACTORY_RESET_PANEL'
+        nextCmd === 'FACTORY_RESET_PANEL' ||
+        nextCmd === 'UNPAIR_SENSOR'
       ) {
         pendingPanelCommands.delete(panel.id);
-        console.log(`[${formatPKT(nowIso)}] 📤 CMD_DELIVERED | ${nextCmd} -> Panel: ${panel.panel_uid}`);
+        console.log(`[${formatPKT(nowIso)}] 📤 CMD_DELIVERED | ${nextCmd}${nextCmdSensorAddress ? ` (${nextCmdSensorAddress})` : ''} -> Panel: ${panel.panel_uid}`);
       }
 
       broadcastUpdate('panel_heartbeat', { panelId: panel.id, panelUid: panel.panel_uid, status: 'Working' });
-      return sendJson(res, 200, {
+      const respObj = {
         ok: true,
         panel_id: panel.panel_uid,
         status: 'Working',
         pairing_mode_requested: pairingActive,
         pending_cmd: nextCmd,
         server_time: Math.floor(Date.now() / 1000),
-      });
+      };
+      if (nextCmd === 'ENTER_PAIRING_MODE' && blockedSensorsCsv) {
+        respObj.blocked_sensors = blockedSensorsCsv;
+      }
+      if (nextCmd === 'UNPAIR_SENSOR' && nextCmdSensorAddress) {
+        respObj.sensor_address = nextCmdSensorAddress;
+      }
+      return sendJson(res, 200, respObj);
     }
 
     // Start 60s Hardware Sensor Pairing Mode on Panel (FD-20 / US-20 — CMD: ENTER_PAIRING_MODE)
@@ -2247,8 +2402,13 @@ const server = http.createServer(async (req, res) => {
       const panel = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
       if (!panel) return sendJson(res, 404, { error: 'Panel not found' });
       activePairingWindows.delete(panelId);
-      // Queue EXIT_PAIRING_MODE so ESP32 breaks out of pairing_mode() on its next 4s poll!
-      pendingPanelCommands.set(panelId, 'EXIT_PAIRING_MODE');
+      // Queue EXIT_PAIRING_MODE so ESP32 breaks out of pairing_mode() on its next 4s poll
+      // (Do NOT overwrite higher-priority UNPAIR_SENSOR or FACTORY_RESET_PANEL commands)
+      const curQueued = pendingPanelCommands.get(panelId);
+      const curQueuedName = typeof curQueued === 'object' && curQueued ? curQueued.cmd : curQueued;
+      if (curQueuedName !== 'UNPAIR_SENSOR' && curQueuedName !== 'FACTORY_RESET_PANEL') {
+        pendingPanelCommands.set(panelId, 'EXIT_PAIRING_MODE');
+      }
       if (wsBridge) wsBridge.exitPairingSession(panel);
       return sendJson(res, 200, { ok: true, panelId, panelUid: panel.panel_uid });
     }
@@ -2637,7 +2797,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === 'DELETE') {
-        const { userId = 2 } = await parseBody(req);
+        const { userId = 2, discard = false } = await parseBody(req);
         const callerRole = getUserRoleForPanel(sensor.panel_id, userId);
         if (callerRole !== 'primary') {
           return sendJson(res, 403, { error: 'Only the Primary Owner can remove sensors.' });
@@ -2646,15 +2806,29 @@ const server = http.createServer(async (req, res) => {
         const flRow = sensor.floor_id ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensor.floor_id) : null;
         const pRow = db.prepare('SELECT panel_uid, panel_name FROM panels WHERE id = ?').get(sensor.panel_id);
         const actorUser = db.prepare('SELECT full_name FROM users WHERE id = ?').get(Number(userId));
-        if (wsBridge && sensor.hex_address) {
-          wsBridge.sendCommandToPanel(sensor.panel_id, {
-            cmd: 'RESET_SENSOR',
-            panel_id: sensor.panel_id,
-            sensor_address: formatHexPrefixed(sensor.hex_address),
-            timestamp: Math.floor(Date.now() / 1000),
+        if (sensor.hex_address) {
+          const hexPref = formatHexPrefixed(sensor.hex_address);
+          pendingPanelCommands.set(sensor.panel_id, {
+            cmd: 'UNPAIR_SENSOR',
+            sensor_address: hexPref,
           });
+          if (wsBridge) {
+            wsBridge.sendCommandToPanel(sensor.panel_id, {
+              cmd: 'UNPAIR_SENSOR',
+              panel_id: sensor.panel_id,
+              sensor_address: hexPref,
+              timestamp: Math.floor(Date.now() / 1000),
+            });
+          }
         }
+        activePairingWindows.delete(sensor.panel_id);
         db.prepare('DELETE FROM sensors WHERE id = ?').run(sensorId);
+
+        if (discard) {
+          // Cleanly discard unsaved draft sensor without creating Removal notifications or Admin spam (Issue #1)
+          broadcastUpdate('sensor_discarded', { sensorId, panelId: sensor.panel_id });
+          return sendJson(res, 200, getHomeownerBootstrap(Number(userId), sensor.panel_id));
+        }
 
         writeAuditLog({
           actorName: actorUser ? actorUser.full_name : 'Homeowner',
@@ -2734,6 +2908,15 @@ const server = http.createServer(async (req, res) => {
         tone: 'warning',
         targetScreen: 'FD-15',
         meta: { incidentId, panelId: inc.panel_id, panelUid: panel ? panel.panel_uid : '', silencedBy: actorLabel },
+      });
+
+      createAdminNotification({
+        category: 'incident',
+        title: `Siren Silenced by ${actorLabel}`,
+        body: `Alarm ${inc.incident_code} on ${panel ? `${panel.panel_name} (${panel.panel_uid})` : 'Panel'} was silenced by ${actorLabel} at ${formatPKT(now)}.`,
+        incidentId,
+        panelId: inc.panel_id,
+        targetScreen: 'W-09',
       });
 
       // Forward CMD: SILENCE_SIREN to physical panel & notify all logged-in family phones over WebSocket

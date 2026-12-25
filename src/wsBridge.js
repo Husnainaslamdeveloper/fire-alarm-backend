@@ -241,15 +241,17 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
     broadcastSseUpdate('pairing_mode_exited', { panelId: panel.id });
   }
 
-  // Handle Panel -> Server EVENT: SENSOR_PAIRED (Section 5 #3)
+  // Handle Panel -> Server EVENT: SENSOR_PAIRED (Section 5 #3 + Exclusivity + Anti-Overwrite)
   function handleSensorPairedEvent(panel, msg) {
     const newHex = normalizeHexAddress(msg.sensor_address);
     if (!newHex) {
       return { ok: false, error: 'Invalid 8-bit sensor_address (must be 0x01 to 0xFE).' };
     }
     const prevHex = normalizeHexAddress(msg.previous_address);
+    const prevMainHex = normalizeHexAddress(msg.previous_main_address);
+    const curMainHex = normalizeHexAddress(msg.main_address || panel.main_address);
 
-    // Stop pairing timeout timer since a real RF sensor paired
+    // Stop pairing timeout timer since a real RF sensor packet arrived
     clearPairingTimer(panel.id);
 
     const now = new Date().toISOString();
@@ -264,19 +266,82 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
           mainHex,
           panel.id
         );
+        panel.main_address = mainHex;
       }
     }
 
-    // Deduplication / Re-pairing edge case (Section 4.1)
-    if (prevHex && prevHex !== newHex) {
-      db.prepare('DELETE FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?').run(panel.id, prevHex);
+    // Issue #3: Enforce strict 1-sensor-to-1-panel exclusivity across all active panels
+    if (prevMainHex && prevHex && (!curMainHex || prevMainHex !== curMainHex)) {
+      const otherPanels = db
+        .prepare("SELECT id, panel_uid, panel_name, main_address FROM panels WHERE id != ? AND user_id IS NOT NULL AND status != 'Deleted'")
+        .all(panel.id);
+      const foreignPanel = otherPanels.find((op) => normalizeHexAddress(op.main_address) === prevMainHex);
+      if (foreignPanel) {
+        const foreignSensor = db
+          .prepare("SELECT id, room_name, hex_address FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ? AND room_name IS NOT NULL AND TRIM(room_name) != ''")
+          .get(foreignPanel.id, prevHex);
+        if (foreignSensor) {
+          const rejectMsg = `This sensor is already paired to another panel (${foreignPanel.panel_name} • ${foreignPanel.panel_uid}). Remove it from that panel first.`;
+          writeAuditLog({
+            actorName: `Panel ${panel.panel_uid} (RF)`,
+            actorRole: 'System',
+            actionType: 'SENSOR_PAIR_REJECTED',
+            panelUid: panel.panel_uid,
+            details: `Blocked cross-panel sensor pairing on ${panel.panel_uid}: sensor 0x${prevMainHex}:0x${prevHex} is already bound to ${foreignPanel.panel_uid} ("${foreignSensor.room_name}").`,
+          });
+          if (panel.user_id) {
+            pushToPanelMembers(panel.id, {
+              event: 'SENSOR_PAIR_REJECTED',
+              panel_id: panel.panel_uid,
+              panel_db_id: panel.id,
+              reason: 'ALREADY_PAIRED_OTHER_PANEL',
+              message: rejectMsg,
+              other_panel_uid: foreignPanel.panel_uid,
+              other_panel_name: foreignPanel.panel_name,
+            });
+          }
+          return {
+            ok: false,
+            rejected: true,
+            reason: 'ALREADY_PAIRED_OTHER_PANEL',
+            message: rejectMsg,
+            unpair_address: formatHexPrefixed(newHex),
+          };
+        }
+      }
     }
 
+    // Issue #2: NEVER silently overwrite an existing saved sensor on this panel
     let sensorRow = db
       .prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?')
       .get(panel.id, newHex);
 
+    if (sensorRow && sensorRow.room_name && String(sensorRow.room_name).trim()) {
+      const rejectMsg = `Sensor slot ${formatHexPrefixed(newHex)} is already paired as "${sensorRow.room_name}" on ${panel.panel_name}.`;
+      if (panel.user_id) {
+        pushToPanelMembers(panel.id, {
+          event: 'SENSOR_PAIR_REJECTED',
+          panel_id: panel.panel_uid,
+          panel_db_id: panel.id,
+          reason: 'ALREADY_PAIRED_THIS_PANEL',
+          message: rejectMsg,
+        });
+      }
+      return {
+        ok: false,
+        rejected: true,
+        reason: 'ALREADY_PAIRED_THIS_PANEL',
+        message: rejectMsg,
+      };
+    }
+
+    // Only deduplicate an unnamed draft at prevHex (never delete a different saved sensor)
+    if (prevHex && prevHex !== newHex) {
+      db.prepare("DELETE FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ? AND (room_name IS NULL OR TRIM(room_name) = '')").run(panel.id, prevHex);
+    }
+
     if (sensorRow) {
+      // Update unnamed draft sensor row
       db.prepare('UPDATE sensors SET status = ?, battery_voltage = ?, battery_percent = ?, last_updated_at = ? WHERE id = ?').run(
         'Online',
         volt,
@@ -298,7 +363,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       sensorRow = db.prepare('SELECT * FROM sensors WHERE id = ?').get(ins.lastInsertRowid);
     }
 
-    const enriched = enrichSensor(sensorRow);
+    const enriched = enrichSensor(sensorRow, panel.panel_uid);
     const floor = sensorRow.floor_id
       ? db.prepare('SELECT floor_name FROM floors WHERE id = ?').get(sensorRow.floor_id)
       : null;
@@ -308,7 +373,7 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       actorRole: 'System',
       actionType: 'SENSOR_PAIRED_RF',
       panelUid: panel.panel_uid,
-      details: `RF Sensor paired at address ${formatHexPrefixed(newHex)} (previous: ${formatHexPrefixed(prevHex || '00')}) on ${panel.panel_uid}.`,
+      details: `RF Sensor paired at address ${formatHexPrefixed(newHex)} (previous: ${formatHexPrefixed(prevMainHex || '00')}:${formatHexPrefixed(prevHex || '00')}) on ${panel.panel_uid}.`,
     });
 
     const eventPayload = {
@@ -329,49 +394,10 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       timestamp: Math.floor(Date.now() / 1000),
     };
 
-    const floorLabel = floor ? floor.floor_name : 'Unassigned Floor';
-    const sensorSummary = `${enriched.device_type_label} (${enriched.sensor_uid} • Addr ${eventPayload.sensor_address})`;
-
-    createAdminNotification({
-      category: 'system',
-      title: `Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
-      body: `${sensorSummary} paired on ${panel.panel_name} (${panel.panel_uid}) • Floor: ${floorLabel} • Battery: ${enriched.battery_percent}%.`,
-      panelId: panel.id,
-      targetScreen: 'W-13',
-    });
-
+    // Note: Persistent "Sensor Paired & Named" User & Admin notifications are dispatched once the user clicks
+    // "Save Device" on FD-23 (PUT /api/sensors/:id), so pressing Back without saving leaves ZERO ghost notifications!
     if (panel.user_id) {
-      createNotificationsForPanelMembers(panel.id, {
-        panelUid: panel.panel_uid,
-        eventType: 'sensor_paired',
-        title: `Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
-        body: `${sensorSummary} paired on ${panel.panel_name} (${panel.panel_uid}) • Floor: ${floorLabel} • Battery: ${enriched.battery_percent}%.`,
-        tone: 'safe',
-        targetScreen: 'FD-23',
-        meta: {
-          sensorId: sensorRow.id,
-          sensorUid: enriched.sensor_uid,
-          sensorName: enriched.display_name,
-          deviceType: enriched.device_type || 'smoke',
-          floorName: floorLabel,
-          batteryPercent: enriched.battery_percent,
-          panelId: panel.id,
-          panelUid: panel.panel_uid,
-          panelName: panel.panel_name,
-        },
-      });
       pushToPanelMembers(panel.id, eventPayload);
-      sendPushToPanelMembers(panel.id, {
-        title: `✅ Sensor Paired — ${panel.panel_name} (${panel.panel_uid})`,
-        body: `${sensorSummary} • Floor: ${floorLabel} • Battery: ${enriched.battery_percent}%`,
-        channelId: 'panel-status',
-        data: {
-          targetScreen: 'FD-23',
-          sensorId: sensorRow.id,
-          panelId: panel.id,
-          panelUid: panel.panel_uid,
-        },
-      }).catch(() => {});
     } else {
       pushToAllAppSockets(eventPayload);
     }
@@ -414,18 +440,22 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       .prepare('SELECT * FROM sensors WHERE panel_id = ? AND UPPER(hex_address) = ?')
       .get(panel.id, hex);
 
-    // If an already-paired RF sensor triggers an alarm before being registered in DB, auto-register it at its hex_address
-    if (!sensor) {
-      const existingFloor = db
-        .prepare('SELECT id FROM floors WHERE panel_id = ? ORDER BY sort_order ASC LIMIT 1')
-        .get(panel.id);
-      const ins = db
-        .prepare(`
-          INSERT INTO sensors (panel_id, floor_id, hex_address, room_name, device_type, status, battery_voltage, battery_percent, last_test_result, paired_via, last_updated_at)
-          VALUES (?, ?, ?, NULL, 'smoke', 'In Alarm', ?, ?, 'Passed', 'physical_button', ?)
-        `)
-        .run(panel.id, existingFloor ? existingFloor.id : null, hex, volt ?? 9.0, pct ?? 100, now);
-      sensor = db.prepare('SELECT * FROM sensors WHERE id = ?').get(ins.lastInsertRowid);
+    // Issue #1: NEVER auto-create an "Unassigned" sensor or fire a Fire Alarm from an unsaved/discarded/removed sensor!
+    if (!sensor || !sensor.room_name || !String(sensor.room_name).trim()) {
+      console.log(
+        `[ALARM_IGNORED] Panel ${panel.panel_uid} sensor 0x${hex} is unsaved/removed — suppressing alarm & requesting UNPAIR_SENSOR.`
+      );
+      return {
+        ok: true,
+        ignored: true,
+        reason: 'UNSAVED_OR_REMOVED_SENSOR',
+        unpair_address: formatHexPrefixed(hex),
+        eventPayload: {
+          event: 'ALARM_IGNORED',
+          panel_id: panel.panel_uid,
+          sensor_address: formatHexPrefixed(hex),
+        },
+      };
     }
 
     const enrichedSensor = enrichSensor(sensor, panel.panel_uid);
