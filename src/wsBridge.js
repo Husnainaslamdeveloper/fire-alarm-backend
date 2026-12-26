@@ -562,18 +562,25 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
         }).catch(() => {});
       }
     } else if (incident) {
-      // Guard against trailing duplicate RF packets within 10s of silencing an active incident
+      // Guard ONLY against trailing duplicate RF packets from the same sensor within 6s of silencing
       const silencedMs = incident.siren_silenced_at
         ? new Date(incident.siren_silenced_at.endsWith('Z') ? incident.siren_silenced_at : incident.siren_silenced_at + 'Z').getTime()
         : 0;
-      const recentlySilenced = Boolean(incident.siren_silenced) && silencedMs && Date.now() - silencedMs < 10000;
+      const sameSensorRow = db
+        .prepare('SELECT id FROM incident_sensors WHERE incident_id = ? AND hex_address = ?')
+        .get(incident.id, hex);
+      const recentlySilenced =
+        Boolean(incident.siren_silenced) &&
+        silencedMs &&
+        ((sameSensorRow && Date.now() - silencedMs < 6000) || Date.now() - silencedMs < 3500);
       if (recentlySilenced) {
-        return { ok: true, skippedDuplicateAfterSilence: true };
+        return { ok: true, ignored: true, skippedDuplicateAfterSilence: true };
       }
       const wasSilenced = Boolean(incident.siren_silenced);
-      // Refresh raised_at to current trigger timestamp so Mobile Red Alert Screen (FD-29) always displays exact current PKT time (UA-074)
+      // Refresh raised_at to current trigger timestamp so Mobile Red Alert Screen (FD-29) always pops up & shows exact current PKT time
       db.prepare('UPDATE incidents SET siren_silenced = ?, raised_at = ? WHERE id = ?').run(sirenActive ? 0 : 1, now, incident.id);
       incident.raised_at = now;
+      incident.siren_silenced = sirenActive ? 0 : 1;
       if (wasSilenced) {
         db.prepare(`
           INSERT INTO incident_timeline (incident_id, actor, event_type, description, tone, created_at)
@@ -639,6 +646,8 @@ function attachWebSocketBridge(httpServer, { broadcastSseUpdate, getFullIncident
       battery_percent: hasVolt ? pct : enrichedSensor?.battery_percent ?? null,
       siren_active: sirenActive,
       incident_id: incident ? incident.id : null,
+      raised_at: incident ? incident.raised_at : now,
+      raised_pkt: formatPKT(incident ? incident.raised_at : now),
       incident: incident && getFullIncident ? getFullIncident(incident.id) : null,
       timestamp: msg.timestamp || Math.floor(Date.now() / 1000),
     };
