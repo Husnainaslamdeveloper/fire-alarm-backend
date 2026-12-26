@@ -3224,11 +3224,11 @@ const server = http.createServer(async (req, res) => {
 
     // Paginated User Notifications (Never capped at 60 — preserves ALL history forever — Issue #1)
     if (pathname === '/api/user/notifications' && method === 'GET') {
-      const userId = Number(urlObj.searchParams.get('userId') || 0);
+      const userId = Number(parsedUrl.searchParams.get('userId') || 0);
       if (!userId) return sendJson(res, 400, { error: 'userId is required' });
-      const tab = String(urlObj.searchParams.get('tab') || 'all').toLowerCase();
-      const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('limit') || 50)));
-      const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
+      const tab = String(parsedUrl.searchParams.get('tab') || 'all').toLowerCase();
+      const limit = Math.max(1, Math.min(200, Number(parsedUrl.searchParams.get('limit') || 50)));
+      const offset = Math.max(0, Number(parsedUrl.searchParams.get('offset') || 0));
 
       const unreadCount = db
         .prepare('SELECT COUNT(*) AS cnt FROM user_notifications WHERE user_id = ? AND is_read = 0')
@@ -3275,10 +3275,10 @@ const server = http.createServer(async (req, res) => {
 
     // Paginated User History Events (Never capped at 40 — preserves ALL history forever — Issue #1)
     if (pathname === '/api/user/history' && method === 'GET') {
-      const userId = Number(urlObj.searchParams.get('userId') || 0);
+      const userId = Number(parsedUrl.searchParams.get('userId') || 0);
       if (!userId) return sendJson(res, 400, { error: 'userId is required' });
-      const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('limit') || 50)));
-      const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
+      const limit = Math.max(1, Math.min(200, Number(parsedUrl.searchParams.get('limit') || 50)));
+      const offset = Math.max(0, Number(parsedUrl.searchParams.get('offset') || 0));
 
       const userRow = db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
       const cleanEm = String(userRow?.email || '').trim().toLowerCase();
